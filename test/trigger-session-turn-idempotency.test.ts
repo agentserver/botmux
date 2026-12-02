@@ -193,16 +193,6 @@ describe('trigger environment overrides', () => {
     expect(result.ok).toBe(true);
     expect(mockForkWorker.mock.calls[0]?.[0]).toMatchObject({ triggerEnv: env });
   });
-
-  it('refuses environment overrides when the harness is launched remotely', async () => {
-    mockGetBot.mockReturnValue({ config: { cliId: 'remote-runner', apiOnly: true } });
-    const ds = existingDs();
-    const result = await triggerSessionTurn(followUpReq('env-remote'), {
-      larkAppId: APP, activeSessions: activeWith(ds), triggerEnv: env,
-    });
-    expect(result).toMatchObject({ ok: false, errorCode: 'bad_request' });
-    expect(mockForkWorker).not.toHaveBeenCalled();
-  });
 });
 
 describe('turn-level idempotency — worker LIVE (sendWorkerInput) branch', () => {

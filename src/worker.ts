@@ -81,7 +81,6 @@ import {
  *   7. On 'restart', kills CLI and re-spawns with --resume
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { supportsTriggerEnvLaunch } from './services/trigger-env.js';
 import { accessSync, chmodSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, existsSync, statSync, lstatSync, readdirSync, readlinkSync, readFileSync, realpathSync, watch as fsWatch, constants as fsConstants, type FSWatcher } from 'node:fs';
 import { BoundedLogFile } from './utils/bounded-log-file.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
@@ -39038,7 +39037,6 @@ function settleAdoptedTraexRuntime(
 
 function validatedLaunchEnv(cfg: Extract<DaemonToWorker, { type: 'init' }>): Record<string, string> | undefined {
   if (!cfg.triggerEnv) return undefined;
-  if (!supportsTriggerEnvLaunch(cfg)) throw new Error('This harness cannot be launched with trigger environment overrides');
   const allowed = botInjectedEnv(cfg.triggerEnv, cfg.envPolicy, cfg.protectedMcpPolicy);
   if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(allowed);
   if (Object.keys(allowed).length !== Object.keys(cfg.triggerEnv).length) {

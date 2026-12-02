@@ -164,7 +164,7 @@ import { getCardFooterExtensionSegments } from '../services/card-footer-extensio
 import { cleanupTraexAskHooks, installHook } from '../adapters/hook-installer.js';
 import { cursorUsageHookCommand, hookCommandFor } from '../adapters/hook-command.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { triggerEnvDigest, supportsTriggerEnvLaunch } from '../services/trigger-env.js';
+import { triggerEnvDigest } from '../services/trigger-env.js';
 import { mayRestoreWriteAdmission } from '../adapters/backend/destroy-result.js';
 import { config } from '../config.js';
 import { archiveUndeliveredReply, shellQuoteDisplayDir } from '../services/undelivered-reply-archive.js';
@@ -23917,11 +23917,10 @@ function forkWorkerPrepared(
     botCfg.backendType,
     config.daemon.backendType,
   );
-  if (ds.triggerEnv && !supportsTriggerEnvLaunch({
-    ...agentCfg, backendType: resolvedBackendType, codexProfile: ds.session.codexProfile,
-    cliInstanceBinding: ds.session.cliInstanceBinding, credentialsSourceDir: botCfg.credentialsSourceDir, adoptedFrom: ds.session.adoptedFrom,
-    existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
-  })) {
+  // External launches and managed credential sources own their environment.
+  if (ds.triggerEnv && (isRemoteBackendType(resolvedBackendType) || resolvedBackendType === 'orca'
+    || ds.session.adoptedFrom || existingAppServerEndpoint || agentCfg.cliLaunchMode
+    || ds.session.codexProfile || ds.session.cliInstanceBinding || botCfg.credentialsSourceDir)) {
     throw new Error('This harness cannot be launched with trigger environment overrides');
   }
   if (ds.session.cliId !== agentCfg.cliId || ds.session.backendType !== resolvedBackendType) {

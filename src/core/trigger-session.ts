@@ -53,7 +53,7 @@ import * as messageQueue from '../services/message-queue.js';
 import type { DaemonSession } from './types.js';
 import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSession } from './types.js';
 import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
-import { triggerEnvDigest, supportsTriggerEnvLaunch } from '../services/trigger-env.js';
+import { triggerEnvDigest } from '../services/trigger-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
 import type { CliTurnPayload } from '../types.js';
@@ -1186,10 +1186,8 @@ async function dispatchSessionTurn(
     if (req.source.type !== 'webhook' || !req.options?.asyncReturnSessionId || req.options.dryRun
       || req.options.workingDir !== undefined || req.options.steer || req.options.allowChatMessages
       || req.target.chatId !== undefined || req.target.rootMessageId !== undefined
-      || req.actor || req.runAs !== undefined || req.payloadTrusted || bot.assistantMode || bot.codexInstancePool
-      || isNativeGatewayCoreProcess()
-      || !supportsTriggerEnvLaunch({ ...bot, backendType: plannedOpeningBackendType({ session: {} }, bot.cliId, bot) })) {
-      return { ok: false, triggerId, errorCode: 'bad_request', error: 'Environment overrides require an async virtual turn with a locally launched harness' };
+      || req.actor || req.runAs !== undefined || req.payloadTrusted || bot.assistantMode || isNativeGatewayCoreProcess()) {
+      return { ok: false, triggerId, errorCode: 'bad_request', error: 'Environment overrides require an async virtual turn' };
     }
   }
 
