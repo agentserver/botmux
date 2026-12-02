@@ -6647,10 +6647,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/trigger') {
-      return handleDashboardTriggerApi(req, res, {
-        proxyToDaemon,
-        supportsTriggerEnv: botId => registry.getByAppId(botId)?.supportsTriggerEnv === true,
-      }, allowOwnerActor);
+      return handleDashboardTriggerApi(req, res, { proxyToDaemon }, allowOwnerActor);
     }
 
     // CLI 下拉选项 (id=选择键 + 展示名), 单一事实源在 cli-selection.CLI_SELECT_OPTIONS,

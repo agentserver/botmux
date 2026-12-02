@@ -35,7 +35,6 @@ export function newTriggerId(): string {
 
 export type TriggerApiDeps = {
   proxyToDaemon: (larkAppId: string, daemonPath: string, init: RequestInit) => Promise<Response>;
-  supportsTriggerEnv?: (larkAppId: string) => boolean;
 };
 
 export type TriggerDispatchLogContext = {
@@ -120,12 +119,6 @@ export async function dispatchTriggerRequest(
   }
 
   const hasEnv = body.options?.env !== undefined;
-  if (hasEnv && !deps.supportsTriggerEnv?.(botId)) {
-    return {
-      status: 503,
-      body: { ok: false, errorCode: 'daemon_upgrade_required', error: 'target daemon does not advertise support for options.env' },
-    };
-  }
   const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined || hasEnv;
   const ownerUnion = body.actorUnionId !== undefined;
   let daemonPath = '/api/trigger';

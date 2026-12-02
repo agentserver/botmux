@@ -39,7 +39,7 @@ function ownerRequest() {
 describe('trigger environment overrides at the Dashboard edge', () => {
   const env = { PROVIDER_API_KEY: 'fixture-credential', PROVIDER_REGION: 'example' };
 
-  async function post({ allowed = true, overrides = env as unknown, oldDaemon = false } = {}) {
+  async function post({ allowed = true, overrides = env as unknown } = {}) {
     const body = request();
     body.target = { kind: 'turn', botId: 'app1' };
     body.options = { asyncReturnSessionId: true, env: overrides as Record<string, string> };
@@ -47,10 +47,7 @@ describe('trigger environment overrides at the Dashboard edge', () => {
     const writeHead = vi.fn();
     const end = vi.fn();
     const proxyToDaemon = vi.fn<Parameters<typeof handleDashboardTriggerApi>[2]['proxyToDaemon']>(async () => Response.json({ ok: true }));
-    await handleDashboardTriggerApi(req, { writeHead, end } as unknown as ServerResponse, {
-      proxyToDaemon,
-      supportsTriggerEnv: botId => botId === 'app1' && !oldDaemon,
-    }, allowed);
+    await handleDashboardTriggerApi(req, { writeHead, end } as unknown as ServerResponse, { proxyToDaemon }, allowed);
     return { status: writeHead.mock.calls[0]?.[0], body: JSON.parse(end.mock.calls[0]?.[0]), proxyToDaemon };
   }
 
@@ -74,12 +71,6 @@ describe('trigger environment overrides at the Dashboard edge', () => {
       expect(result.status).toBe(status);
       expect(result.proxyToDaemon).not.toHaveBeenCalled();
     }
-  });
-
-  it('reports an old daemon before sending the environment values', async () => {
-    const result = await post({ oldDaemon: true });
-    expect(result).toMatchObject({ status: 503, body: { ok: false, errorCode: 'daemon_upgrade_required' } });
-    expect(result.proxyToDaemon).not.toHaveBeenCalled();
   });
 });
 
