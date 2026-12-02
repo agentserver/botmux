@@ -8,6 +8,7 @@ vi.mock('../src/services/trigger-log-store.js', () => ({ appendTriggerLog: vi.fn
 import { buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
 import { validateTriggerRequest, TRIGGER_SOURCE_TYPES, type TriggerRequest } from '../src/services/trigger-types.js';
 import { dispatchTriggerRequest, handleDashboardTriggerApi, queryTriggerResult, rejectActorOnDeniedTrigger } from '../src/dashboard/trigger-api.js';
+import { TRIGGER_ENV_PATH } from '../src/services/trigger-env.js';
 import { resolveDashboardRequestGate } from '../src/dashboard/request-identity.js';
 import { appendTriggerLog } from '../src/services/trigger-log-store.js';
 
@@ -35,6 +36,52 @@ function ownerRequest() {
     envelope: { format: 'text', sourceName: 'Example client', trusted: false },
   };
 }
+
+describe('trigger environment overrides at the Dashboard edge', () => {
+  const env = { PROVIDER_API_KEY: 'fixture-credential', PROVIDER_REGION: 'example' };
+
+  async function post({ allowed = true, route = true, overrides = env as unknown, oldDaemon = false } = {}) {
+    const body = request();
+    body.target = { kind: 'turn', botId: 'app1' };
+    body.options = { asyncReturnSessionId: true, env: overrides as Record<string, string> };
+    const req = Readable.from([Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage;
+    const writeHead = vi.fn();
+    const end = vi.fn();
+    const proxyToDaemon = vi.fn(async () => oldDaemon
+      ? Response.json({ error: 'not_found' }, { status: 404 })
+      : Response.json({ ok: true }));
+    await handleDashboardTriggerApi(req, { writeHead, end } as unknown as ServerResponse, { proxyToDaemon }, allowed, route);
+    return { status: writeHead.mock.calls[0]?.[0], body: JSON.parse(end.mock.calls[0]?.[0]), proxyToDaemon };
+  }
+
+  it('forwards a validated map to the dedicated host IPC route and omits values from the audit', async () => {
+    const result = await post();
+    expect(result).toMatchObject({ status: 200, body: { ok: true } });
+    expect(result.proxyToDaemon).toHaveBeenCalledTimes(1);
+    const [botId, path, init] = result.proxyToDaemon.mock.calls[0] as unknown as [string, string, RequestInit];
+    expect([botId, path]).toEqual(['app1', TRIGGER_ENV_PATH]);
+    expect(JSON.parse(String(init.body)).options.env).toEqual(env);
+    expect(JSON.stringify(vi.mocked(appendTriggerLog).mock.calls)).not.toContain(env.PROVIDER_API_KEY);
+  });
+
+  it('refuses unauthorized callers, the ordinary route, and invalid maps', async () => {
+    for (const [input, status] of [
+      [{ allowed: false }, 403], [{ route: false }, 403], [{ overrides: {} }, 400],
+      [{ overrides: { CODEX_HOME: '/invalid' } }, 400], [{ overrides: { 'invalid-name': 'x' } }, 400],
+      [{ overrides: { PROVIDER_REGION: false } }, 400],
+    ] as const) {
+      const result = await post(input);
+      expect(result.status).toBe(status);
+      expect(result.proxyToDaemon).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reports an old daemon without retrying through the ordinary route', async () => {
+    const result = await post({ oldDaemon: true });
+    expect(result).toMatchObject({ status: 503, body: { ok: false, errorCode: 'daemon_upgrade_required' } });
+    expect(result.proxyToDaemon).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('owner actor at the dashboard edge', () => {
   const token = 'fixture-admin-token';

@@ -10,6 +10,7 @@ import {
 } from '../services/trigger-log-store.js';
 import { jsonRes } from './http.js';
 import { logger } from '../utils/logger.js';
+import { TRIGGER_ENV_PATH } from '../services/trigger-env.js';
 
 const MAX_TRIGGER_BODY_BYTES = 512 * 1024;
 
@@ -120,8 +121,10 @@ export async function dispatchTriggerRequest(
 
   const hostFields = body.runAs !== undefined || body.options?.workingDir !== undefined;
   const ownerUnion = body.actorUnionId !== undefined;
+  const envRoute = body.options?.env !== undefined;
   let daemonPath = '/api/trigger';
-  if (webhookUser) daemonPath = '/api/trigger/webhook-user';
+  if (envRoute) daemonPath = TRIGGER_ENV_PATH;
+  else if (webhookUser) daemonPath = '/api/trigger/webhook-user';
   else if (ownerUnion) daemonPath = '/api/trigger/owner-union';
   else if (hostFields) daemonPath = '/api/trigger/host';
   else if (body.actor === 'owner') daemonPath = '/api/trigger/owner';
@@ -140,7 +143,7 @@ export async function dispatchTriggerRequest(
       ok: false,
       triggerId: newTriggerId(),
       errorCode: 'daemon_offline',
-      error: error?.message ?? 'target daemon is unavailable',
+      error: envRoute ? 'target daemon is unavailable' : error?.message ?? 'target daemon is unavailable',
     }), { status: 502, headers: { 'content-type': 'application/json' } });
   }
   const text = await upstream.text();
@@ -156,14 +159,15 @@ export async function dispatchTriggerRequest(
     };
   }
 
-  if ((webhookUser || hostFields || ownerUnion) && upstream.status === 404 && parsed.errorCode === undefined) {
+  if ((webhookUser || hostFields || ownerUnion || envRoute) && upstream.status === 404 && parsed.errorCode === undefined) {
     // An older daemon has no such route. Its router 404 carries no
     // errorCode; a current daemon's session_not_found DOES, so do not mask that
     // legitimate target failure as an upgrade problem.
     upstream = new Response(JSON.stringify({
       ok: false,
       errorCode: 'daemon_upgrade_required',
-      error: webhookUser
+      error: envRoute ? 'target daemon does not support trigger environment overrides; upgrade it before retrying'
+        : webhookUser
         ? 'target daemon does not support verified user webhooks; upgrade it before sending these requests'
         : 'target daemon does not support runAs/options.workingDir/actorUnionId; upgrade it before using these fields',
     }), { status: 503, headers: { 'content-type': 'application/json' } });
@@ -211,7 +215,11 @@ export async function handleDashboardTriggerApi(
   res: ServerResponse,
   deps: TriggerApiDeps,
   allowOwnerActor = false,
+  envRoute = false,
 ): Promise<void> {
+  if (envRoute && !allowOwnerActor) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'trigger_env_not_allowed' });
+  }
   let raw: unknown;
   try {
     raw = await readJsonBodyWithLimit(req);
@@ -223,11 +231,10 @@ export async function handleDashboardTriggerApi(
   if (!allowOwnerActor && hasTriggerIdentityClaim(raw)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed', error: 'actor and runAs require the local Dashboard administrator token' });
   }
-  const valid = validateTriggerRequest(raw);
+  const valid = validateTriggerRequest(raw, false, envRoute);
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
 
-  const body = valid.request;
-  const result = await dispatchTriggerRequest(body, deps);
+  const result = await dispatchTriggerRequest(valid.request, deps);
   return jsonRes(res, result.status, result.body);
 }
 
