@@ -1,0 +1,6 @@
+apiVersion: v2
+name: botmux
+description: Feishu/Lark to AI coding CLI bridge
+type: application
+version: 0.1.9-agentserver.1
+appVersion: "3.59.40"
