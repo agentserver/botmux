@@ -67,7 +67,7 @@ import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updat
 export interface TriggerSessionDeps {
   larkAppId: string;
   activeSessions: Map<string, DaemonSession>;
-  /** Supplied only by the authenticated environment trigger endpoint. */
+  /** Supplied only by the authenticated host trigger handler. */
   triggerEnv?: Record<string, string>;
   /** Set only by the daemon's public trigger entry for a request submitted
    *  from outside (core/turn-origin isExternallySubmittedTriggerSource).

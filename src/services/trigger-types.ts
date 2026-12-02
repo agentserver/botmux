@@ -163,7 +163,7 @@ export interface TriggerRequest {
      *  only from trusted-host callers, never on the unauthenticated core-only
      *  loopback route. */
     workingDir?: string;
-    /** Environment overrides for a Codex launch admitted by /api/trigger/env. */
+    /** Environment overrides for a Codex launch submitted by a trusted host. */
     env?: Record<string, string>;
   };
 }
@@ -309,7 +309,7 @@ export function hasTriggerIdentityClaim(raw: unknown): boolean {
     || (isRecord(raw) && (Object.hasOwn(raw, 'actorUnionId') || Object.hasOwn(raw, 'runAs')));
 }
 
-export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false, envRoute = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
+export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false, allowEnv = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
   if (!isRecord(raw)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'request body must be an object' } };
   }
@@ -372,11 +372,11 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
     return { ok: false, status: 400, body: { ok: false, errorCode: 'target_required', error: 'target.kind must be turn or workflow' } };
   }
   const options = isRecord(raw.options) ? raw.options : {};
-  if (options.env !== undefined && !envRoute) {
-    return { ok: false, status: 403, body: { ok: false, errorCode: 'trigger_env_not_allowed' } };
-  }
-  if (envRoute && !validTriggerEnv(options.env)) {
-    return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'options.env must be a non-empty map of permitted environment names to strings' } };
+  if (options.env !== undefined) {
+    if (!allowEnv) return { ok: false, status: 403, body: { ok: false, errorCode: 'trigger_env_not_allowed' } };
+    if (!validTriggerEnv(options.env)) {
+      return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'options.env must be a non-empty map of permitted environment names to strings' } };
+    }
   }
   // Strict boolean typing for the mode/gate flags. The validator derives these
   // with `=== true` but triggerSessionTurn consumes some with truthiness; a

@@ -216,7 +216,7 @@ About `model` / `reasoningEffort`:
 
 ### 4.6 Set the Codex launch environment
 
-Send `POST /api/trigger/env` with the Dashboard administrator token. Provide a string-to-string map in `options.env`, for example `{"PROVIDER_API_KEY": "…", "PROVIDER_REGION": "example"}`. Use `source.type: "webhook"`, `target.kind: "turn"`, and `options.asyncReturnSessionId: true` for a virtual session using local Codex (tmux or PTY).
+Send `POST /api/trigger` with the Dashboard administrator token. Provide a string-to-string map in `options.env`, for example `{"PROVIDER_API_KEY": "…", "PROVIDER_REGION": "example"}`. Use `source.type: "webhook"`, `target.kind: "turn"`, and `options.asyncReturnSessionId: true` for a virtual session using local Codex (tmux or PTY). If the target daemon lacks support, the Dashboard returns `503 daemon_upgrade_required` before dispatching.
 
 Send `target.sessionId` and the same `options.env` on follow-up. Environment overrides apply when the process starts. Start a new session to change them. The durable session record stores only a validation digest. Use HTTPS to transfer the environment values.
 

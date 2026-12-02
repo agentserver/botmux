@@ -1,8 +1,6 @@
 import { sanitizePerBotEnv, sessionEnvLock } from '../core/per-bot-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 
-export const TRIGGER_ENV_PATH = '/api/trigger/env';
-
 /** Validate the full map so the caller never unknowingly loses an override. */
 export function validTriggerEnv(raw: unknown): raw is Record<string, string> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;

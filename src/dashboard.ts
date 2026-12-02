@@ -129,7 +129,6 @@ import {
   type WorkflowDaemonIpcTarget,
 } from './workflows/v3/daemon-ipc-auth.js';
 import { handleDashboardTriggerApi, rejectActorOnDeniedTrigger } from './dashboard/trigger-api.js';
-import { TRIGGER_ENV_PATH } from './services/trigger-env.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
@@ -6647,8 +6646,11 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && (url.pathname === '/api/trigger' || url.pathname === TRIGGER_ENV_PATH)) {
-      return handleDashboardTriggerApi(req, res, { proxyToDaemon }, allowOwnerActor, url.pathname === TRIGGER_ENV_PATH);
+    if (req.method === 'POST' && url.pathname === '/api/trigger') {
+      return handleDashboardTriggerApi(req, res, {
+        proxyToDaemon,
+        supportsTriggerEnv: botId => registry.getByAppId(botId)?.supportsTriggerEnv === true,
+      }, allowOwnerActor);
     }
 
     // CLI 下拉选项 (id=选择键 + 展示名), 单一事实源在 cli-selection.CLI_SELECT_OPTIONS,

@@ -516,7 +516,6 @@ import {
 } from '../services/role-profile-store.js';
 import { triggerSessionTurn } from './trigger-session.js';
 import { validateTriggerRequest, type TriggerResponse } from '../services/trigger-types.js';
-import { TRIGGER_ENV_PATH } from '../services/trigger-env.js';
 import {
   listHeadlessSessions,
   readHeadlessSession,
@@ -10771,11 +10770,7 @@ ipcRoute('DELETE', '/api/schedules/:id', requireBoundBot((_req, res, p) => {
   }
 }, NOT_BOUND_BODY.okFalse));
 
-async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user' | 'env'): Promise<void> {
-  const envRoute = endpoint === 'env';
-  if (envRoute && !isTrustedHostIpcRequest(req)) {
-    return jsonRes(res, 403, { ok: false, errorCode: 'trigger_env_not_allowed' });
-  }
+async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user'): Promise<void> {
   const ownerActorEndpoint = endpoint === 'owner';
   // owner-union carries `actorUnionId`, plus any host field the request also needs.
   const ownerUnionEndpoint = endpoint === 'owner-union';
@@ -10792,8 +10787,9 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   } catch {
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error: 'invalid JSON body' });
   }
-  const valid = validateTriggerRequest(body, webhookUser, envRoute);
+  const valid = validateTriggerRequest(body, webhookUser, endpoint === 'host');
   if (!valid.ok) return jsonRes(res, valid.status, valid.body);
+  const { env: triggerEnv, ...options } = valid.request.options ?? {};
   if (!hostFieldsEndpoint && ownerActorEndpoint !== (valid.request.actor === 'owner')) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
@@ -10839,7 +10835,6 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       });
     }
     // Keep environment values out of the request used to build prompts and audit events.
-    const { env: triggerEnv, ...options } = valid.request.options ?? {};
     const request = triggerEnv ? { ...valid.request, options } : valid.request;
     const result = await triggerSessionTurn(request, {
       larkAppId: cachedLarkAppId, activeSessions,
@@ -10875,13 +10870,12 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
           : 500;
     return jsonRes(res, status, result);
   } catch (e: any) {
-    return jsonRes(res, 500, { ok: false, errorCode: 'trigger_failed', error: envRoute ? 'Trigger with environment overrides failed' : e?.message ?? String(e) });
+    return jsonRes(res, 500, { ok: false, errorCode: 'trigger_failed', error: triggerEnv ? 'Trigger with environment overrides failed' : e?.message ?? String(e) });
   }
 }
 
 const unboundTriggerResponse = { ok: false, errorCode: 'bot_not_found', error: 'larkAppId_not_set' };
 ipcRoute('POST', '/api/trigger', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'ordinary'), unboundTriggerResponse));
-ipcRoute('POST', TRIGGER_ENV_PATH, requireBoundBot((req, res) => handleTriggerIpc(req, res, 'env'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/host', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'host'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner-union', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner-union'), unboundTriggerResponse));

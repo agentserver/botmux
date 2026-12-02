@@ -20,6 +20,7 @@ export interface DaemonInfo {
   bootInstanceId?: string;
   /** Auth protocol advertised atomically with the boot identity. */
   workflowIpcProtocol?: string;
+  supportsTriggerEnv?: true;
   /** Presence-based session-store capability. Copy only; never a write permit. */
   sessionStoreProtocol?: string;
   /** Running binary version. Copy only; never compared by size. */
