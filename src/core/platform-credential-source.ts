@@ -17,17 +17,21 @@ import {
   requestCredentialGrant,
   platformCredentialsUrl,
   describeCredentialGrantFailure,
+  BYTEDCLI_REGIONAL_GRANT_VARIABLES,
+  type BytedcliGrantRegion,
+  type CredentialGrant,
   type CredentialGrantResult,
   type CredentialGrantRequest,
 } from '../platform/credential-grant-client.js';
 import { resolveUnionIdFromOpenId } from '../im/lark/client.js';
+import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { logger } from '../utils/logger.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
-import type { LarkCliIdentity, BytedCliIdentity } from './cli-identity.js';
+import type { LarkCliIdentity, BytedCliIdentity, BytedcliRegion } from './cli-identity.js';
 
 export type PlatformIdentityResolution =
-  | { state: 'granted'; identity: LarkCliIdentity | BytedCliIdentity; expiresAt: number }
+  | { state: 'granted'; identity: LarkCliIdentity | BytedCliIdentity; expiresAt: number; unionId: string; bindingKey: string }
   /** This machine is not bound to a platform; nothing was asked. */
   | { state: 'unbound' }
   /** The platform knows the person but has no usable credential for this tool
@@ -43,6 +47,9 @@ export type ResolvePlatformIdentityArgs = {
   tool: TriggerUserAuthTool;
   sessionId: string;
   turnId?: string;
+  cloudJwtRegions?: CredentialGrantRequest['cloudJwtRegions'];
+  /** Request-owned broker cancellation, forwarded through contact and grant. */
+  signal?: AbortSignal;
 } & (
   /** The turn's own sender, scoped to this bot's app; its union_id is looked up. */
   | { openId: string; unionId?: undefined }
@@ -54,9 +61,18 @@ export type ResolvePlatformIdentityArgs = {
 
 interface Deps {
   readBinding: () => { platformUrl: string; machineToken: string; machineId: string } | null;
-  resolveUnionId: (larkAppId: string, openId: string) => Promise<string | null>;
-  requestGrant: (req: CredentialGrantRequest, opts: { binding: { platformUrl: string; machineToken: string; machineId: string } }) => Promise<CredentialGrantResult>;
+  resolveUnionId: (larkAppId: string, openId: string, signal?: AbortSignal) => Promise<string | null>;
+  requestGrant: (req: CredentialGrantRequest, opts: { binding: { platformUrl: string; machineToken: string; machineId: string }; signal?: AbortSignal }) => Promise<CredentialGrantResult>;
   now: () => number;
+}
+
+function platformBindingKey(binding: NonNullable<ReturnType<Deps['readBinding']>>): string {
+  return JSON.stringify([binding.platformUrl.replace(/\/+$/, ''), binding.machineId]);
+}
+
+export function activePlatformCredentialBindingKey(): string | undefined {
+  const binding = deps.readBinding();
+  return binding ? platformBindingKey(binding) : undefined;
 }
 
 const realDeps: Deps = {
@@ -66,7 +82,8 @@ const realDeps: Deps = {
   },
   // Resolved at call time, not module load: tests that stub the lark client
   // module with a fixed export set must still be able to import this file.
-  resolveUnionId: (larkAppId, openId) => resolveUnionIdFromOpenId(larkAppId, openId),
+  resolveUnionId: (larkAppId, openId, signal) => signal
+    ? resolveUnionIdFromOpenId(larkAppId, openId, signal) : resolveUnionIdFromOpenId(larkAppId, openId),
   requestGrant: (req, opts) => requestCredentialGrant(req, opts),
   now: () => Date.now(),
 };
@@ -146,7 +163,8 @@ export function noteSenderUnionId(larkAppId: string, openId: unknown, unionId: u
 const unionIdLookups = new Map<string, Promise<string | null>>();
 export const UNION_ID_SHARE_MS = 5_000;
 
-async function unionIdFor(larkAppId: string, openId: string): Promise<string | null> {
+export async function platformUnionIdFor(larkAppId: string, openId: string, signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return null;
   const key = `${larkAppId}|${openId}`;
   const hit = unionIdCache.get(key);
   if (hit && deps.now() - hit.at < UNION_ID_TTL_MS) {
@@ -155,6 +173,9 @@ async function unionIdFor(larkAppId: string, openId: string): Promise<string | n
     unionIdCache.set(key, hit);
     return hit.unionId;
   }
+  // A broker's cancellation must not affect legacy/shared lookups or another
+  // request's signal. Only request-owned contact calls take this path.
+  if (signal) return lookupUnionId(larkAppId, openId, key, depsGeneration, signal);
   const inFlight = unionIdLookups.get(key);
   if (inFlight) return inFlight;
   const lookup = lookupUnionId(larkAppId, openId, key, depsGeneration);
@@ -168,9 +189,10 @@ async function unionIdFor(larkAppId: string, openId: string): Promise<string | n
   }
 }
 
-async function lookupUnionId(larkAppId: string, openId: string, key: string, generation: number): Promise<string | null> {
+async function lookupUnionId(larkAppId: string, openId: string, key: string, generation: number, signal?: AbortSignal): Promise<string | null> {
   let unionId: string | null = null;
-  try { unionId = await deps.resolveUnionId(larkAppId, openId); } catch { unionId = null; }
+  try { unionId = signal ? await deps.resolveUnionId(larkAppId, openId, signal) : await deps.resolveUnionId(larkAppId, openId); } catch { unionId = null; }
+  if (signal?.aborted) return null;
   if (unionId && UNION_ID_RE.test(unionId)) {
     if (generation === depsGeneration) rememberUnionId(key, unionId);
     return unionId;
@@ -185,8 +207,20 @@ async function lookupUnionId(larkAppId: string, openId: string, key: string, gen
  *
  * Note `LARKSUITE_CLI_APP_ID` is the PLATFORM's Feishu app (the issuer of the
  * user token), deliberately not this bot's app id — the two differ by design.
+ *
+ * Regional ByteCloud JWTs come in the same grant as the default one — same
+ * request, same union_id — so they are this turn's sender's as much as it is.
+ * Each must claim the partition it is filed under, as the local mint requires,
+ * and not be expired already: one that fails either would only move the
+ * failure, so it is dropped and that partition's calls are refused like any
+ * other missing region.
  */
-function toIdentity(tool: TriggerUserAuthTool, variables: Record<string, string>): LarkCliIdentity | BytedCliIdentity | null {
+function toIdentity(
+  tool: TriggerUserAuthTool,
+  grant: Pick<CredentialGrant, 'variables' | 'cloudJwtRegions' | 'cloudJwtRegionStates'>,
+  now: number,
+): LarkCliIdentity | BytedCliIdentity | null {
+  const { variables } = grant;
   const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
   if (tool === 'lark-cli') {
     const appId = variables.LARKSUITE_CLI_APP_ID;
@@ -197,7 +231,29 @@ function toIdentity(tool: TriggerUserAuthTool, variables: Record<string, string>
   const cloudJwt = variables.BYTEDCLI_USER_CLOUD_JWT;
   if (!nonEmpty(cloudJwt)) return null;
   const codeJwt = variables.BYTEDCLI_USER_CODE_JWT;
-  return { tool, cloudJwt, ...(nonEmpty(codeJwt) ? { codeJwt } : {}) };
+  const regionalCloudJwts: Partial<Record<BytedcliRegion, string>> = {};
+  let regionalIssued = false;
+  for (const [region, key] of Object.entries(BYTEDCLI_REGIONAL_GRANT_VARIABLES) as Array<[BytedcliGrantRegion, string]>) {
+    const jwt = variables[key];
+    if (!nonEmpty(jwt)) continue;
+    regionalIssued = true;
+    const claims = jwtClaims(jwt);
+    if (claims?.region !== region) {
+      logger.warn(`[trigger-user-auth] platform bytedcli grant: ${key} does not claim partition ${region}; dropped`);
+    } else if (typeof claims.exp === 'number' && claims.exp * 1_000 <= now) {
+      logger.warn(`[trigger-user-auth] platform bytedcli grant: ${key} has already expired; dropped`);
+    } else {
+      regionalCloudJwts[region] = jwt;
+    }
+  }
+  return {
+    tool,
+    cloudJwt,
+    ...(nonEmpty(codeJwt) ? { codeJwt } : {}),
+    ...(Object.keys(regionalCloudJwts).length ? { regionalCloudJwts } : {}),
+    ...(grant.cloudJwtRegionStates ? { regionalCloudJwtStates: grant.cloudJwtRegionStates } : {}),
+    regionalCloudJwtSource: grant.cloudJwtRegions || grant.cloudJwtRegionStates || regionalIssued ? 'platform' : 'platform-legacy',
+  };
 }
 
 /** The platform page a refused person should open (null when unbound). */
@@ -210,12 +266,14 @@ export function platformAuthorizeUrl(): string | null {
  * Resolve this turn's identity from the platform. Never throws.
  */
 export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs): Promise<PlatformIdentityResolution> {
+  if (args.signal?.aborted) return { state: 'unavailable', detail: 'credential request cancelled' };
   const binding = deps.readBinding();
   if (!binding) return { state: 'unbound' };
 
   const unionId = args.unionId !== undefined
     ? (UNION_ID_RE.test(args.unionId) && !args.unionId.startsWith('ou_') ? args.unionId : null)
-    : await unionIdFor(args.botConfig.larkAppId, args.openId);
+    : await platformUnionIdFor(args.botConfig.larkAppId, args.openId, args.signal);
+  if (args.signal?.aborted) return { state: 'unavailable', detail: 'credential request cancelled' };
   if (!unionId) {
     logger.warn(`[trigger-user-auth] platform grant skipped for ${args.tool}: could not resolve union_id for sender`);
     return { state: 'unavailable', detail: 'sender union_id unresolved' };
@@ -227,15 +285,17 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
     appId: args.botConfig.larkAppId,
     sessionId: args.sessionId,
     ...(args.turnId ? { turnId: args.turnId } : {}),
-  }, { binding });
+    ...(args.cloudJwtRegions ? { cloudJwtRegions: args.cloudJwtRegions } : {}),
+  }, { binding, ...(args.signal ? { signal: args.signal } : {}) });
+  if (args.signal?.aborted) return { state: 'unavailable', detail: 'credential request cancelled' };
 
   if (result.ok) {
-    const identity = toIdentity(args.tool, result.value.variables);
+    const identity = toIdentity(args.tool, result.value, deps.now());
     if (!identity) {
       logger.warn(`[trigger-user-auth] platform ${args.tool} grant malformed: required variable missing`);
       return { state: 'unavailable', detail: 'malformed grant' };
     }
-    return { state: 'granted', identity, expiresAt: result.value.expiresAt };
+    return { state: 'granted', identity, expiresAt: result.value.expiresAt, unionId, bindingKey: platformBindingKey(binding) };
   }
   const detail = describeCredentialGrantFailure(result);
   const pageUrl = platformCredentialsUrl({ binding }) ?? undefined;
@@ -281,6 +341,4 @@ export function platformRefusalReason(resolution: Exclude<PlatformIdentityResolu
   }
 }
 
-export function reasonTag(reason: string): string {
-  return `[reason=${reason}]`;
-}
+export { reasonTag } from './refusal-reasons.js';

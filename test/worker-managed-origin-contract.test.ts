@@ -12,9 +12,12 @@ import { SessionController } from '../src/core/session-controller.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as identities from '../src/im/lark/identity-cache.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
+import { sameRuntime, sameWorker } from '../src/services/session-contract.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
+import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import * as tokens from '../src/utils/user-token.js';
-import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -46,7 +49,7 @@ function fixture({ preAdmit = false, cliId = 'codex-app' } = {}) {
     commands.push({ ...message, sessionCommand: controller.command(message) }); callback?.(null); return true; } }; ds.worker = worker;
   const hostEnv: any = { ds, worker, sessionController: controller, contractWorker: workerRef, botCfg: {}, sessionCliId: () => cliId,
     logger: { warn: vi.fn(), debug: vi.fn(), info: vi.fn() }, t: 'managed-origin', currentGatewayCallerOpenId: () => undefined,
-    currentTurnProcessIdentities: () => ['100:1000'], noteTurnDispatchAttempt: vi.fn(), ensureAutomaticTaskContinuationLease: vi.fn(), sameTrustedPrincipal };
+    currentTurnProcessIdentities: () => ['100:1000'], noteTurnDispatchAttempt: vi.fn(), ensureAutomaticTaskContinuationLease: vi.fn(), sameTrustedPrincipal, sameWorker, sameRuntime, randomBytes, cb: {} };
   hostEnv.handleLegacyWorkerMessage = loadWorkerPoolClosure('handleLegacyWorkerMessage', hostEnv);
   const realLegacy = hostEnv.handleLegacyWorkerMessage;
   hostEnv.handleLegacyWorkerMessage = async (message: any) => {
@@ -64,7 +67,9 @@ function fixture({ preAdmit = false, cliId = 'codex-app' } = {}) {
   const drain = async () => { while (pending.length) await Promise.all(pending.splice(0)); };
   const sender: any = { controllerForSession: () => controller, pendingOrdinaryImDeliveries: new Map(),
     workerIpcBootstrapStates: new Map(), logger: hostEnv.logger, tag: () => 'tracked-origin', ORDINARY_IM_TRANSPORT_TIMEOUT_MS: 2_000, ORDINARY_IM_MAX_ATTEMPTS: 3,
+    getBot: () => ({ config: {} }),
     failOrdinaryImDelivery: vi.fn() };
+  sender.assistantLiveInputAdmission = loadWorkerPoolFunction('assistantLiveInputAdmission', sender);
   for (const name of ['ordinaryImDeliveryKey', 'ensurePrincipalLaneInboundTurnBinding', 'clearOrdinaryImDeliveryTimer',
     'clearOrdinaryImDelivery', 'acknowledgeOrdinaryImDeliveryReceipt', 'completeOrdinaryImDelivery',
     'retryOrFailOrdinaryImDelivery', 'afterWorkerIpcBootstrap', 'releaseWorkerIpcBootstrap',
@@ -85,6 +90,310 @@ function fixture({ preAdmit = false, cliId = 'codex-app' } = {}) {
   return { root, ds, store, controller, scope, startup, current, execution, authority, caller, hostEnv, env, wire, drain,
     sender, commands, tracked, receive };
 }
+describe('argv-baked opening execution through the session contract', () => {
+  function coldStart(opts: { cliId?: string; argvTracked?: boolean; argvBusy?: boolean } = {}) {
+    const h = fixture({ preAdmit: true, cliId: opts.cliId ?? 'pi' });
+    const scope = new WorkerSessionEventScope(h.controller.ref, h.hostEnv.contractWorker);
+    scope.noteAdmission({ ref: h.execution, phase: 'queued' });
+    Object.assign(h.env, {
+      workerSessionEventScope: scope,
+      currentBotmuxDispatchAttempt: h.execution.dispatchAttempt,
+      retiredTurnIds: new Set<string>(),
+      turnExecutionClock: new TurnExecutionClock(),
+      inputDeliveryEvidence: new InputDeliveryEvidenceTracker(),
+      cliSpawnGeneration: 1,
+      webTerminalInputGeneration: 0,
+      cliInterruptGeneration: 0,
+      spawnArgvNeedsWorkingSeed: opts.argvTracked ?? true,
+      spawnArgvInitialPromptBusy: opts.argvBusy ?? false,
+      isPromptReady: false,
+      pendingTurnExecutionStart: undefined,
+    });
+    h.env.markTurnExecutionStart = loadWorkerFunction('markTurnExecutionStart', h.env);
+    h.env.armPendingArgvTurnExecutionStart = loadWorkerFunction('armPendingArgvTurnExecutionStart', h.env);
+    const startInitial = (turnId: string, dispatchAttempt?: number) => {
+      h.env.markTurnExecutionStart(turnId, dispatchAttempt);
+      h.env.armPendingArgvTurnExecutionStart(turnId, dispatchAttempt, opts.argvTracked ?? true);
+    };
+    return { h, scope, startInitial };
+  }
+
+  function beginOpeningRuntime(h: ReturnType<typeof fixture>, scope: WorkerSessionEventScope, physicalId?: string) {
+    const opening = scope.beginRuntime(undefined, physicalId);
+    scope.run(opening, () => {
+      h.env.send({ type: 'runtime_binding_started', bindingId: opening.bindingId });
+    }, h.execution);
+    return opening;
+  }
+
+  async function finishOpeningRuntime(
+    h: ReturnType<typeof fixture>,
+    scope: WorkerSessionEventScope,
+    opening: ReturnType<WorkerSessionEventScope['beginRuntime']>,
+    opts: { continuesBindingId?: string; nativeSessionId?: string } = {},
+  ) {
+    scope.run(opening, () => {
+      opening.identity = {
+        backend: 'tmux', physicalId: opening.physicalId, proof: 'process_start',
+        nativeSessionId: opts.nativeSessionId ?? 'argv-cold-start',
+      };
+      h.env.send({
+        type: 'runtime_binding', bindingId: opening.bindingId, identity: opening.identity,
+        ...(opts.continuesBindingId ? { continuesBindingId: opts.continuesBindingId } : {}),
+      });
+    }, h.execution);
+    await h.drain();
+    const assignments = h.commands.filter(m => m.type === 'runtime_contract_assigned' && m.bindingId === opening.bindingId);
+    expect(assignments).toHaveLength(1);
+    return assignments[0];
+  }
+
+  async function bindOpeningRuntime(h: ReturnType<typeof fixture>, scope: WorkerSessionEventScope) {
+    const opening = beginOpeningRuntime(h, scope);
+    const assigned = await finishOpeningRuntime(h, scope, opening);
+    return { opening, assigned };
+  }
+
+  it.each([
+    { cliId: 'pi', argvBusy: false },
+    { cliId: 'grok', argvBusy: true },
+  ])('defers and replays the original $cliId start so the first working frame is admitted', async ({ cliId, argvBusy }) => {
+    vi.useFakeTimers();
+    const { h, scope, startInitial } = coldStart({ cliId, argvBusy });
+    const { turnId, dispatchAttempt } = h.execution;
+    const startedAtMs = Date.now();
+    startInitial(turnId, dispatchAttempt);
+    h.env.publishSandboxRelayCapability();
+    await h.drain();
+
+    // Init has real local timing but no runtime-scoped IPC to reject yet.
+    expect(h.wire.filter(m => m.type === 'turn_execution_started')).toHaveLength(0);
+    expect(h.env.turnExecutionClock.peek(turnId, dispatchAttempt, startedAtMs + 1, startedAtMs + 1)?.durationMs).toBe(1);
+    expect(h.env.inputDeliveryEvidence.writeStartedAtMs({ turnId, cliGeneration: 1 })).toBe(startedAtMs);
+    expect(h.hostEnv.logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('runtime_scope_missing'));
+
+    const { opening, assigned } = await bindOpeningRuntime(h, scope);
+    vi.setSystemTime(startedAtMs + 5_000);
+    const assign = loadWorkerMessageHandler('runtime_contract_assigned', h.env);
+    await assign(assigned);
+    await h.drain();
+
+    const starts = () => h.wire.filter(m => m.type === 'turn_execution_started');
+    expect(starts()).toHaveLength(1);
+    expect(starts()[0]).toMatchObject({
+      turnId, dispatchAttempt, startedAtMs,
+      sessionContract: { scope: { runtime: assigned.runtime, execution: h.execution } },
+    });
+    expect(h.store.execution(h.controller.ref, h.execution.executionId)).toMatchObject({
+      phase: 'submitting', runtime: assigned.runtime,
+    });
+
+    // The real sampler predates the binding and therefore has no ALS scope here.
+    // The replayed submission must nevertheless give its working frame a runtime.
+    const ingest = vi.spyOn(h.controller, 'ingest');
+    const legacy = h.hostEnv.handleLegacyWorkerMessage;
+    // This fixture proves contract admission, not the downstream card reducer.
+    h.hostEnv.handleLegacyWorkerMessage = async (message: any) => {
+      if (message.type !== 'screen_update') await legacy(message);
+    };
+    h.env.send({ type: 'screen_update', content: 'Working...', status: 'working', turnId, dispatchAttempt });
+    await h.drain();
+    const screenCall = ingest.mock.calls.findIndex(([message]) => message.type === 'screen_update');
+    expect(screenCall).toBeGreaterThanOrEqual(0);
+    expect(ingest.mock.results[screenCall]?.value).toMatchObject({ kind: 'current' });
+
+    // A repeated daemon assignment cannot publish a second start.
+    await assign(assigned);
+    await h.drain();
+    expect(starts()).toHaveLength(1);
+    expect(scope.currentBinding()).toBe(opening);
+  });
+
+  it('leaves a non-argv opening start for the later literal write, with that write as its start instant', async () => {
+    vi.useFakeTimers();
+    const { h, scope, startInitial } = coldStart({ cliId: 'claude-code', argvTracked: false });
+    const { turnId, dispatchAttempt } = h.execution;
+    const initialAtMs = Date.now();
+    startInitial(turnId, dispatchAttempt);
+    h.env.publishSandboxRelayCapability();
+    const { opening, assigned } = await bindOpeningRuntime(h, scope);
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+    expect(h.wire.filter(m => m.type === 'turn_execution_started')).toHaveLength(0);
+
+    vi.setSystemTime(initialAtMs + 5_000);
+    scope.run(opening, () => h.env.markTurnExecutionStart(turnId, dispatchAttempt), h.execution);
+    await h.drain();
+    const starts = h.wire.filter(m => m.type === 'turn_execution_started');
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({ turnId, dispatchAttempt, startedAtMs: initialAtMs + 5_000 });
+    expect(h.env.pendingTurnExecutionStart).toBeUndefined();
+  });
+
+  it('replays an argv start without requiring a live sandbox relay capability', async () => {
+    const { h, scope, startInitial } = coldStart({ cliId: 'pi' });
+    const { turnId, dispatchAttempt } = h.execution;
+    startInitial(turnId, dispatchAttempt);
+    // Capability publication can fail independently of execution tracking.
+    expect(h.env.sandboxRelayCapability).toBeUndefined();
+    const { assigned } = await bindOpeningRuntime(h, scope);
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+    const starts = h.wire.filter(m => m.type === 'turn_execution_started');
+    expect(starts).toHaveLength(1);
+    expect(starts[0].sessionContract.scope).toMatchObject({ runtime: assigned.runtime, execution: h.execution });
+    expect(h.wire.filter(m => m.type === 'managed_turn_origin')).toHaveLength(0);
+  });
+
+  it('lets a non-argv literal write use bindingId while runtime assignment is pending, then drains it', async () => {
+    vi.useFakeTimers();
+    const { h, scope, startInitial } = coldStart({ cliId: 'claude-code', argvTracked: false });
+    const { turnId, dispatchAttempt } = h.execution;
+    const initialAtMs = Date.now();
+    startInitial(turnId, dispatchAttempt);
+    h.env.publishSandboxRelayCapability();
+    const opening = beginOpeningRuntime(h, scope);
+
+    // The reservation exists but identity/runtime have not landed yet. The
+    // bindingId is sufficient for the host to hold this real write for draining.
+    vi.setSystemTime(initialAtMs + 5_000);
+    scope.run(opening, () => h.env.markTurnExecutionStart(turnId, dispatchAttempt), h.execution);
+    await h.drain();
+    const starts = h.wire.filter(m => m.type === 'turn_execution_started');
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({
+      turnId, dispatchAttempt, startedAtMs: initialAtMs + 5_000,
+      sessionContract: { bindingId: opening.bindingId },
+    });
+    expect(starts[0].sessionContract.scope.runtime).toBeUndefined();
+    expect(h.store.deferredEvents(h.controller.ref, opening.bindingId)).toHaveLength(1);
+
+    const assigned = await finishOpeningRuntime(h, scope, opening);
+    expect(h.store.execution(h.controller.ref, h.execution.executionId)).toMatchObject({ phase: 'submitting', runtime: assigned.runtime });
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+    expect(h.wire.filter(m => m.type === 'turn_execution_started')).toHaveLength(1);
+  });
+
+  it('drains a follow-up literal write made while an in-process rebind is still unassigned', async () => {
+    const { h, scope } = coldStart({ cliId: 'claude-code', argvTracked: false });
+    const next = h.controller.admitInput('om_turn_2');
+    scope.noteAdmission({ ref: next, phase: 'queued' });
+    h.env.currentBotmuxTurnId = next.turnId;
+    h.env.currentBotmuxDispatchAttempt = next.dispatchAttempt;
+    const rebind = beginOpeningRuntime(h, scope, h.current.physicalId);
+
+    scope.run(rebind, () => h.env.markTurnExecutionStart(next.turnId, next.dispatchAttempt), next);
+    await h.drain();
+    const starts = h.wire.filter(m => m.type === 'turn_execution_started');
+    expect(starts).toHaveLength(1);
+    expect(starts[0].sessionContract).toMatchObject({ bindingId: rebind.bindingId });
+    expect(h.store.deferredEvents(h.controller.ref, rebind.bindingId)).toHaveLength(1);
+
+    const assigned = await finishOpeningRuntime(h, scope, rebind, {
+      continuesBindingId: h.current.bindingId,
+      nativeSessionId: 'native',
+    });
+    expect(h.store.execution(h.controller.ref, next.executionId)).toMatchObject({ phase: 'submitting', runtime: assigned.runtime });
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+    expect(h.wire.filter(m => m.type === 'turn_execution_started')).toHaveLength(1);
+  });
+
+  it('does not replay when the resumed admission already has a runtime binding', async () => {
+    const { h, scope, startInitial } = coldStart({ cliId: 'pi' });
+    const { turnId, dispatchAttempt } = h.execution;
+    startInitial(turnId, dispatchAttempt);
+    h.env.publishSandboxRelayCapability();
+    const { assigned } = await bindOpeningRuntime(h, scope);
+    assigned.executions = [h.execution];
+    assigned.admissionStates = assigned.admissionStates.map((state: any) => state.ref.executionId === h.execution.executionId
+      ? { ...state, runtime: assigned.runtime, phase: 'submitting' } : state);
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+    expect(h.wire.filter(m => m.type === 'turn_execution_started')).toHaveLength(0);
+    expect(h.env.pendingTurnExecutionStart).toBeUndefined();
+  });
+
+  it('replays after a Grok pre-execution ready has cleared both UI seed flags', async () => {
+    vi.useFakeTimers();
+    const { h, scope, startInitial } = coldStart({ cliId: 'grok', argvBusy: true });
+    const { turnId, dispatchAttempt } = h.execution;
+    const startedAtMs = Date.now();
+    startInitial(turnId, dispatchAttempt);
+    h.env.publishSandboxRelayCapability();
+    const { assigned } = await bindOpeningRuntime(h, scope);
+
+    // The first Grok ready is pre-execution: markPromptReady clears the seed
+    // flags and revokes readiness while the argv turn is still running.
+    h.env.spawnArgvNeedsWorkingSeed = false;
+    h.env.spawnArgvInitialPromptBusy = false;
+    h.env.isPromptReady = false;
+    vi.setSystemTime(startedAtMs + 5_000);
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+
+    const starts = h.wire.filter(m => m.type === 'turn_execution_started');
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({ turnId, dispatchAttempt, startedAtMs });
+    expect(h.store.execution(h.controller.ref, h.execution.executionId)).toMatchObject({ phase: 'submitting', runtime: assigned.runtime });
+  });
+
+  it('does not replay after a quiescence argv turn already reached its completing ready', async () => {
+    const { h, scope, startInitial } = coldStart({ cliId: 'pi' });
+    const { turnId, dispatchAttempt } = h.execution;
+    startInitial(turnId, dispatchAttempt);
+    h.env.publishSandboxRelayCapability();
+    const { assigned } = await bindOpeningRuntime(h, scope);
+    h.env.spawnArgvNeedsWorkingSeed = false;
+    h.env.spawnArgvInitialPromptBusy = false;
+    h.env.isPromptReady = true;
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+    expect(h.wire.filter(m => m.type === 'turn_execution_started')).toHaveLength(0);
+    expect(h.env.pendingTurnExecutionStart).toBeUndefined();
+  });
+
+  it.each(['contract', 'local'] as const)('does not replay a start after the turn is terminal (%s source)', async terminal => {
+    const { h, scope, startInitial } = coldStart();
+    const { turnId, dispatchAttempt } = h.execution;
+    startInitial(turnId, dispatchAttempt);
+    h.env.publishSandboxRelayCapability();
+    const { assigned } = await bindOpeningRuntime(h, scope);
+    if (terminal === 'contract') {
+      assigned.admissionStates = assigned.admissionStates.map((state: any) => state.ref.executionId === h.execution.executionId
+        ? { ...state, phase: 'succeeded' } : state);
+    } else {
+      h.env.turnTerminalEmitted = vi.fn((id: string, attempt?: number) => id === turnId && attempt === dispatchAttempt);
+    }
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+    expect(h.wire.filter(m => m.type === 'turn_execution_started')).toHaveLength(0);
+    expect(h.env.pendingTurnExecutionStart).toBeUndefined();
+  });
+
+  it('does not replay a pending start into a different dispatch attempt', async () => {
+    const { h, scope, startInitial } = coldStart();
+    const { turnId, dispatchAttempt } = h.execution;
+    startInitial(turnId, dispatchAttempt);
+    const nextExecution = h.controller.admitInput(turnId, 2);
+    scope.noteAdmission({ ref: nextExecution, phase: 'queued' });
+    h.env.currentBotmuxDispatchAttempt = 2;
+    const authority = new ActiveTurnAuthority();
+    authority.reserve({ turnId, dispatchAttempt: 2, caller: h.caller });
+    authority.markStarted({ turnId, dispatchAttempt: 2, caller: h.caller });
+    h.env.activeTurnAuthority = authority;
+    h.env.publishSandboxRelayCapability();
+
+    const { assigned } = await bindOpeningRuntime(h, scope);
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned);
+    await h.drain();
+    expect(h.wire.filter(m => m.type === 'turn_execution_started')).toHaveLength(0);
+    expect(h.env.pendingTurnExecutionStart).toBeUndefined();
+  });
+});
+
+
 describe('managed origin publication through the session contract', () => {
   it('publishes the queued ordinary turn and its full human caller before execution starts', async () => {
     const h = fixture({ preAdmit: true });
@@ -98,12 +407,119 @@ describe('managed origin publication through the session contract', () => {
     expect(h.store.execution(h.controller.ref, h.execution.executionId)).toMatchObject({ phase: 'queued' });
     expect(h.store.execution(h.controller.ref, h.execution.executionId)?.runtime).toBeUndefined();
   });
+  it('publishes incomplete provenance through worker IPC and retains it in the daemon origin', async () => {
+    const h = fixture({ preAdmit: true });
+    h.scope.run(h.startup, () => h.scope.rememberExecution(h.execution));
+    h.authority.adoptEnvelopePreservingPrincipal({
+      turnId: h.execution.turnId,
+      caller: { requestLarkAppId: h.ds.larkAppId, requestUserOpenId: 'ou_bot', senderType: 'bot' as const },
+    });
+    h.scope.run(h.current, () => {
+      h.scope.enterTurn(h.execution.turnId);
+      h.env.publishSandboxRelayCapability();
+    });
+    await h.drain();
+    expect(h.wire[0]).toMatchObject({ type: 'managed_turn_origin', provenanceIncomplete: true });
+    expect(h.ds.managedTurnOrigin).toMatchObject({ turnId: h.execution.turnId, provenanceIncomplete: true });
+  });
+
   it('rejects a publication from an old semantic context even if the PID marker and authority have the new turn', async () => {
     const h = fixture({ preAdmit: true }); h.scope.rememberExecution(h.execution, h.current);
     h.scope.run(h.startup, () => h.env.publishSandboxRelayCapability()); await h.drain();
     expect(h.env.writeCliPidMarker).toHaveBeenCalled(); expect(h.authority.identity().caller).toEqual(h.caller);
     expect(h.ds.managedTurnOrigin).toBeUndefined();
     expect(h.hostEnv.logger.warn).toHaveBeenCalledWith(expect.stringMatching(/Dropped managed_turn_origin from current worker turn=\S+ reason=(stale_runtime_scope|execution_scope_unproven)$/));
+  });
+  it('republishes the opening turn origin with the runtime once the daemon assigns it, in the daemon reply order', async () => {
+    const h = fixture({ preAdmit: true });
+    h.env.currentBotmuxDispatchAttempt = undefined; h.env.retiredTurnIds = new Set();
+    const turnId = h.execution.turnId;
+    const opening = h.scope.beginRuntime();
+    h.scope.run(opening, () => {
+      h.env.send({ type: 'runtime_binding_started', bindingId: opening.bindingId });
+      h.scope.enterTurn(turnId);
+      h.env.publishSandboxRelayCapability();
+      h.scope.recordSubmission(turnId);
+      h.env.send({ type: 'turn_execution_started', turnId, startedAtMs: Date.now() });
+      opening.identity = { backend: 'tmux', physicalId: '200:2000', proof: 'process_start', nativeSessionId: 'opening-native' };
+      h.env.send({ type: 'runtime_binding', bindingId: opening.bindingId, identity: opening.identity });
+    }, h.execution);
+    await h.drain();
+    const assigned = h.commands.filter(m => m.type === 'runtime_contract_assigned' && m.bindingId === opening.bindingId);
+    expect(assigned).toHaveLength(1);
+    expect(assigned[0].executions).toEqual([]);
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned[0]);
+    await h.drain();
+    const origins = h.wire.filter(m => m.type === 'managed_turn_origin');
+    expect(origins.at(-1).sessionContract.scope).toMatchObject({ runtime: assigned[0].runtime, execution: h.execution });
+    expect(h.ds.managedTurnOrigin).toMatchObject({ turnId, callerOpenId: 'ou_human', capability: h.env.sandboxRelayCapability.token });
+  });
+  it('delivers a capability rotated under a rebind that has no runtime yet, so the turn-end revocation clears the origin', async () => {
+    const h = fixture({ preAdmit: true });
+    for (const name of ['completeManagedTurnOriginRevocation', 'unlinkManagedOriginCapabilityFiles']) h.env[name] = loadWorkerFunction(name, h.env);
+    const turnId = h.execution.turnId;
+    h.scope.run(h.current, () => {
+      h.scope.enterTurn(turnId);
+      h.env.publishSandboxRelayCapability();
+      h.scope.recordSubmission(turnId);
+      h.env.send({ type: 'turn_execution_started', turnId, startedAtMs: Date.now() });
+    }, h.execution);
+    await h.drain();
+    const first = h.ds.managedTurnOrigin?.capability;
+    const rebind = h.scope.beginRuntime(undefined, h.current.physicalId);
+    h.scope.run(rebind, () => {
+      h.env.send({ type: 'runtime_binding_started', bindingId: rebind.bindingId });
+      rebind.identity = { backend: 'tmux', physicalId: '101:1001', proof: 'process_start', nativeSessionId: 'native' };
+      h.env.send({ type: 'runtime_binding', bindingId: rebind.bindingId, identity: rebind.identity, continuesBindingId: h.current.bindingId });
+      h.env.publishSandboxRelayCapability();
+    });
+    await h.drain();
+    const rotated = h.env.sandboxRelayCapability.token;
+    expect(rotated).not.toBe(first);
+    expect(h.ds.managedTurnOrigin?.capability).toBe(rotated);
+    h.env.currentBotmuxDispatchAttempt = undefined; h.env.retiredTurnIds = new Set();
+    const assigned = loadWorkerMessageHandler('runtime_contract_assigned', h.env);
+    for (const message of h.commands.filter(m => m.type === 'runtime_contract_assigned' && m.bindingId === rebind.bindingId)) await assigned(message);
+    await h.drain();
+    expect(h.ds.managedTurnOrigin?.capability).toBe(h.env.sandboxRelayCapability.token);
+    h.scope.run(h.current, () => h.env.completeManagedTurnOriginRevocation(h.env.sandboxRelayCapability, turnId, undefined), h.execution);
+    await h.drain();
+    expect(h.ds.managedTurnOrigin?.turnId).toBeUndefined();
+    expect(h.hostEnv.logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('Ignored stale live capability'));
+  });
+  it('defers cold-start managed_turn_origin IPC until a runtime binding exists, avoiding runtime_scope_missing drops', async () => {
+    const h = fixture({ preAdmit: true, cliId: 'antigravity' });
+    // Fresh cold-start scope with no runtime binding started yet (init before spawnCli).
+    const freshScope = new WorkerSessionEventScope(h.controller.ref, h.hostEnv.contractWorker);
+    freshScope.noteAdmission({ ref: h.execution, phase: 'queued' });
+    h.env.workerSessionEventScope = freshScope;
+    h.env.currentBotmuxDispatchAttempt = undefined;
+    h.env.retiredTurnIds = new Set();
+
+    h.env.publishSandboxRelayCapability();
+    await h.drain();
+    expect(h.env.sandboxRelayCapability?.turnId).toBe(h.execution.turnId);
+    expect(h.env.writeCliPidMarker).toHaveBeenCalled();
+    expect(h.wire.filter(m => m.type === 'managed_turn_origin')).toHaveLength(0);
+    expect(h.hostEnv.logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('runtime_scope_missing'));
+
+    // Once spawnCli opens and binds the runtime, runtime_contract_assigned publishes the live origin.
+    const opening = freshScope.beginRuntime();
+    freshScope.run(opening, () => {
+      h.env.send({ type: 'runtime_binding_started', bindingId: opening.bindingId });
+      opening.identity = { backend: 'tmux', physicalId: '300:3000', proof: 'process_start', nativeSessionId: 'agy-cold-start' };
+      h.env.send({ type: 'runtime_binding', bindingId: opening.bindingId, identity: opening.identity });
+    }, h.execution);
+    await h.drain();
+    const assigned = h.commands.filter(m => m.type === 'runtime_contract_assigned' && m.bindingId === opening.bindingId);
+    expect(assigned).toHaveLength(1);
+    await loadWorkerMessageHandler('runtime_contract_assigned', h.env)(assigned[0]);
+    await h.drain();
+    const origins = h.wire.filter(m => m.type === 'managed_turn_origin');
+    expect(origins).toHaveLength(1);
+    expect(origins[0].sessionContract.scope).toMatchObject({ runtime: assigned[0].runtime, execution: h.execution });
+    expect(h.ds.managedTurnOrigin).toMatchObject({ turnId: h.execution.turnId, callerOpenId: 'ou_human', capability: h.env.sandboxRelayCapability.token });
+    expect(h.hostEnv.logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('Dropped managed_turn_origin'));
   });
 });
 
@@ -185,7 +601,7 @@ it('authorizes the real bound auth-request route from the human origin produced 
   expect(h.ds.managedTurnOrigin?.callerOpenId).toBe('ou_human');
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's1' ? h.ds : undefined);
   vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: { larkAppId: h.ds.larkAppId, larkAppSecret: 'test-secret',
-    triggerUserAuth: { enabled: true, tools: ['lark-cli'], fallback: 'none' } } } as any);
+    triggerUserAuth: { enabled: true, tools: ['lark-cli'] } } } as any);
   vi.spyOn(identities, 'getIdentity').mockReturnValue({ openId: 'ou_human', type: 'user', source: 'sender', updatedAt: 0 });
   vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(undefined);
   const oauth = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({ authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=test',

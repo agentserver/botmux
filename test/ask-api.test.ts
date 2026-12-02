@@ -7,6 +7,14 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseAskBody, verifiedAskMention } from '../src/core/ask-api.js';
+import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
+
+it('accepts a native standalone question with one option and a custom answer path', () => {
+  const q = [{ prompt: 'Native choice', options: [{ key: '1', label: 'Confirm' }], multiSelect: false }];
+  expect(parseAskBody(validBody({ originKind: NATIVE_STANDALONE_ASK_ORIGIN, questions: q })))
+    .toMatchObject({ questions: q, originKind: NATIVE_STANDALONE_ASK_ORIGIN });
+  expect(parseAskBody(validBody({ originKind: 'hook', questions: q }))).toHaveProperty('error');
+});
 
 function validBody(over: Record<string, unknown> = {}) {
   return {
@@ -25,6 +33,17 @@ function validBody(over: Record<string, unknown> = {}) {
 }
 
 describe('parseAskBody — happy path', () => {
+  it('accepts no deadline only for an explicit invocation with a stable request identity', () => {
+    expect(parseAskBody(validBody({ timeoutMs: 0, originKind: 'explicit', requestId: 'stable' })))
+      .toMatchObject({ timeoutMs: 0, originKind: 'explicit', requestId: 'stable' });
+    for (const originKind of [undefined, 'hook', 'permission', 'host_explicit']) {
+      expect(parseAskBody(validBody({ timeoutMs: 0, originKind, requestId: 'stable' })))
+        .toHaveProperty('error');
+    }
+    expect(parseAskBody(validBody({ timeoutMs: 0, originKind: 'explicit' })))
+      .toHaveProperty('error');
+  });
+
   it('parses explicit result acknowledgement without treating it as a new Ask', () => {
     expect(parseAskBody(validBody({ requestId: 'stable', originKind: 'explicit', acknowledge: true }))).toMatchObject({ acknowledge: true, requestId: 'stable' });
   });

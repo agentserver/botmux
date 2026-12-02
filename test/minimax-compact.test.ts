@@ -1,3 +1,4 @@
+import { MinimaxFinalReceiver } from '../src/services/minimax-final-control.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -5,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { createMinimaxAdapter } from '../src/adapters/cli/minimax.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { finalizeRawCommandDelivery } from '../src/core/raw-command-writer.js';
 import { classifyRawDispatchFailure, rewrapSubmissionFailure } from '../src/core/raw-dispatch-failure.js';
 import { AmbiguousSubmissionBlockedError } from '../src/adapters/backend/types.js';
@@ -13,7 +15,8 @@ import { isCodexAppCliId } from '../src/adapters/cli/types.js';
 import { resolveCodexAppFinalTurnIdentity } from '../src/adapters/cli/codex-app-turn.js';
 import { normalizeFinalUsage } from '../src/services/codex-app-runner-protocol.js';
 import { bridgePostText } from '../src/services/bridge-fallback-gate.js';
-import { runnerFinalOutcome } from '../src/services/runner-final-outcome.js';
+import { runnerFinalOutcome, appRunnerSilenceDisposition } from '../src/services/runner-final-outcome.js';
+import { isNativeGatewayCoreProcess } from '../src/core/runtime-mode.js';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { claudeSwitchKindForCommand } from '../src/utils/claude-switch-confirm.js';
 import { CodexAppFlushPromptReplay } from '../src/utils/codex-app-turn-liveness.js';
@@ -28,6 +31,7 @@ function rawWorker(adapter: ReturnType<typeof createMinimaxAdapter>, backend: { 
     cliAdapter: adapter, SubmissionWriteError, commandLineWriteTail: Promise.resolve(), commandLineWritesPending: 0,
     backend, lastInitConfig: { cliId: 'minimax', adoptMode: false }, isPromptReady: true,
     isFlushing: false, cliRestartInProgress: false, currentBotmuxTurnId: undefined,
+    minimaxFinalReceiver: new MinimaxFinalReceiver(() => {}),
     pendingRawInputs: [], captureRevision: 0, captureIdentityAnnounced: false,
     renderer: undefined, usageLimitTracker: { beginTurn() {} }, currentUsageLimitSnapshot: () => undefined,
     applyMojoLivePatch() {}, tmuxScrolledHalfPages: 0, traexAutoModelController: undefined,
@@ -73,7 +77,7 @@ function idleQueue(worker: ReturnType<typeof rawWorker>) {
     refreshHookReviewInputHold: noop, hookReviewHoldsQueuedWrite: off, pendingInputMayFlush: () => true,
     rpcLifecycleFailClosedOwners: new Set(), codexBridgeFallbackActive: off,
     runtimePtyInputPolicy: () => ({ supportsTypeAhead: false, allowBackToBackWrites: false }),
-    pendingInputAllowsTypeAhead: off, directRpcTurnBlocksTypeAhead: off, activeTurnBlocks: off,
+    pendingInputAllowsTypeAhead: off, directRpcTurnBlocksTypeAhead: off, programStatusBlockedHoldsTypeAhead: off, activeTurnBlocks: off,
     promotePendingHumanInterruption: noop,
     effectiveBackendType: 'tmux', CodexAppFlushPromptReplay, codexAppTurnLiveness: { hasActiveTurn: off },
     bareShellChecked: true, firstWriteMayProceed: () => true, hasRunStartupCommands: true,
@@ -162,6 +166,28 @@ it.each([true, false])('reannounces ready after a proven unsubmitted compact, in
   expect(drainStates).toEqual([false]);
 });
 
+it('does not reopen the compact gate after an untouched failure while another compact remains queued', async () => {
+  const backend = { write: vi.fn(() => true), sendText: vi.fn(() => true), sendSpecialKeys: vi.fn(() => true) };
+  const worker = rawWorker(createMinimaxAdapter('/not-executed'), backend);
+  const drain = vi.fn(async () => {});
+  worker.scope.flushPending = drain;
+  const second = { type: 'raw_input' as const, content: '/compact', turnId: 'compact-second' };
+  // The first command is already dequeued and being written when the next one
+  // arrives; its rejected write must not make readiness overtake that queue.
+  backend.sendSpecialKeys.mockImplementation(() => {
+    if (!worker.scope.pendingRawInputs.includes(second)) worker.scope.pendingRawInputs.push(second);
+    return false;
+  });
+
+  await worker.deliver({ type: 'raw_input', content: '/compact', turnId: 'compact-first' });
+
+  expect(worker.events).toContainEqual({ type: 'turn_terminal', turnId: 'compact-first', status: 'ambiguous' });
+  expect(worker.events.filter(event => event.type === 'prompt_ready')).toHaveLength(0);
+  expect(worker.scope.pendingRawInputs).toEqual([second]);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(drain).toHaveBeenCalledOnce();
+});
+
 it.each(['replaced', 'restarting'] as const)('does not reannounce a rejected compact when the backend is %s', async transition => {
   const backend = { write: vi.fn(() => true), sendText: vi.fn(() => true), sendSpecialKeys: vi.fn(() => false) };
   const replacement = { write: vi.fn(() => true) };
@@ -230,7 +256,7 @@ it('keeps the active business final attributable until queued compact actually s
   Object.assign(worker.scope, {
     currentBotmuxTurnId: 'business-turn', isPromptReady: false,
     activeTurnAuthority: authority, isCodexAppCliId, resolveCodexAppFinalTurnIdentity,
-    normalizeFinalUsage, bridgePostText, runnerFinalOutcome,
+    normalizeFinalUsage, bridgePostText, runnerFinalOutcome, appRunnerSilenceDisposition, isNativeGatewayCoreProcess,
     readSendMarkers: () => [], bridgeGateInputForTurn: () => ({}), notifyExplicitRepliesObserved() {},
     attributableExplicitReplyMarkersForTurnWindow: () => [], shouldSuppressBridgeEmit: () => false,
     replyDeliveryMode: () => 'send', sessionId: 'compact-test', currentBotmuxDispatchAttempt: undefined,
@@ -278,4 +304,24 @@ it('queues a compact IPC while the ordinary input flush owns submission', async 
   expect(worker.scope.pendingRawInputs).toEqual([compact]);
   expect(worker.scope.currentBotmuxTurnId).toBe('business-turn');
   expect(backend.write).not.toHaveBeenCalled();
+});
+
+it('forwards the pending dispatch attempt through the real flush into the MiniMax frame', async () => {
+  const harness = workerSubmitHarness();
+  const backend = { write: vi.fn(() => true) };
+  harness.scope.backend = backend;
+  harness.scope.cliAdapter = createMinimaxAdapter('/not-executed');
+  harness.scope.lastInitConfig = { cliId: 'minimax', adoptMode: false };
+  harness.scope.codexBridgeFallbackActive = () => false;
+  harness.scope.stampMojoTurnMark = () => {};
+  harness.scope.requeueUnsubmittedQueuedActivation = () => {};
+
+  await harness.flush();
+
+  expect(backend.write).toHaveBeenCalledOnce();
+  const written = backend.write.mock.calls[0][0];
+  const prefix = '::botmux-minimax:';
+  expect(written.startsWith(prefix)).toBe(true);
+  const payload = JSON.parse(Buffer.from(written.slice(prefix.length).replace(/\r$/, ''), 'base64').toString('utf8'));
+  expect(payload).toMatchObject({ content: 'payload', replyTurnId: 'delivery', replyDispatchAttempt: 1 });
 });

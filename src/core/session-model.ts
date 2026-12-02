@@ -1,7 +1,7 @@
 import { modelPinView, cliMatchesBot, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
-import { cliModelSupportsReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
-import { groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
+import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
+import { isGroupModelCliId, groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import {
@@ -10,6 +10,7 @@ import {
   type TraexAutoModelConfig,
   type TraexAutoModelRuntimeState,
 } from '../services/traex-auto-model.js';
+import type { QuotaFallbackSessionState } from '../services/quota-fallback-chain.js';
 
 /** Minimal shape of the runtime session needed to resolve a launch model. */
 export type LaunchModelSession = {
@@ -20,6 +21,7 @@ export type LaunchModelSession = {
     modelPin?: ModelPin;
     cliSessionId?: string;
     traexAutoModelRuntime?: TraexAutoModelRuntimeState;
+    quotaFallback?: QuotaFallbackSessionState;
     groupDefaultModels?: GroupDefaultModels;
     scope?: 'thread' | 'chat';
     chatType?: 'group' | 'p2p';
@@ -37,7 +39,7 @@ export type LaunchModelSession = {
 /** Scope is checked at launch: some creation paths assign it after creating the row. */
 export function resolveSessionGroupSettings(ds: LaunchModelSession, cliId: string | undefined): GroupModelSettings {
   const isTopic = ds.session.scope !== 'chat' && ds.session.chatType !== 'p2p' && !ds.session.adoptedFrom;
-  return isTopic && (cliId === 'codex' || cliId === 'claude-code')
+  return isTopic && isGroupModelCliId(cliId)
     ? groupModelSettings(ds.session.groupDefaultModels?.[cliId]) : {};
 }
 
@@ -51,7 +53,29 @@ export type LaunchModelBotConfig = {
 export type SessionLaunchModelChoice = {
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
+  /** A durable pool state that forbids launching any out-of-pool default. */
+  blocked?: 'catalog_empty';
 };
+
+export class SessionLaunchModelBlockedError extends Error {
+  readonly blocked = 'catalog_empty' as const;
+  constructor() {
+    super('catalog_empty');
+    this.name = 'SessionLaunchModelBlockedError';
+  }
+}
+
+export function isSessionLaunchModelBlockedError(error: unknown): error is SessionLaunchModelBlockedError {
+  return error instanceof SessionLaunchModelBlockedError
+    || (error instanceof Error && (error as SessionLaunchModelBlockedError).blocked === 'catalog_empty');
+}
+
+/** Launch callers must opt into the blocked state explicitly instead of
+ * interpreting an empty pool as an absent model/policy. */
+export function assertSessionLaunchModelChoiceAllowed(choice: SessionLaunchModelChoice): SessionLaunchModelChoice {
+  if (choice.blocked) throw new SessionLaunchModelBlockedError();
+  return choice;
+}
 
 /**
  * Resolve both the concrete launch model and the optional virtual-auto policy.
@@ -69,6 +93,8 @@ export function resolveSessionLaunchModelChoice(
   let logicalModel: string | undefined;
   if (ds.session.dispatchLaunchSpec) {
     logicalModel = ds.session.dispatchLaunchSpec.effective.model;
+  } else if (ds.session.quotaFallback && ds.session.quotaFallback.cliId === cliId) {
+    logicalModel = ds.session.quotaFallback.model;
   } else if (ds.spawnModelOverride) {
     logicalModel = ds.spawnModelOverride;
   } else if (supportsCodexModelSelection(ds.session) && ds.session.codexModelSelection?.override
@@ -95,7 +121,8 @@ export function resolveSessionLaunchModelChoice(
     return { model: logicalModel };
   }
   const auto = botCfg?.traexAutoModel;
-  if (!auto?.enabled || auto.models.length === 0) return {};
+  if (!auto?.enabled) return {};
+  if (auto.models.length === 0) return { traexAutoModel: auto, blocked: 'catalog_empty' };
   const runtime = ds.session.traexAutoModelRuntime;
   return {
     model: validTraexAutoModelRuntime(auto, runtime, ds.session.cliSessionId) ? runtime.model : auto.models[0],
@@ -117,23 +144,25 @@ export function resolveSessionLaunchModelChoice(
  *
  * Precedence:
  *   1. a persisted dispatch launch specification.
- *   2. `spawnModelOverride` — an explicit per-trigger choice (trigger API
+ *   2. the quota fallback chain step this session moved to, while its CLI is
+ *      the session's CLI (`undefined` model = that CLI's default).
+ *   3. `spawnModelOverride` — an explicit per-trigger choice (trigger API
  *      `options.model`), in-memory only, see DaemonSession.
- *   3. a confirmed native Codex model override, bound to this conversation
+ *   4. a confirmed native Codex model override, bound to this conversation
  *      (local Codex PTY/tmux only). Applying a BotMux pin also drives the
  *      native CLI to that model, at which point the override self-clears, so a
  *      pin resumes governing once the native setting catches up.
- *   4. an explicit `modelPin` — only while cliMatchesBot and the session is
+ *   5. an explicit `modelPin` — only while cliMatchesBot and the session is
  *      not a shared adopt. A pin is a user action, never a frozen copy of a bot
  *      default (#773), and can be cleared.
- *   5. the group default captured at topic creation, for the selected CLI.
+ *   6. the group default captured at topic creation, for the selected CLI.
  *      Later group edits never alter this snapshot.
- *   6. the live bot config, **only when the session's frozen `cliId` still
+ *   7. the live bot config, **only when the session's frozen `cliId` still
  *      matches the bot's** — a session pinned to another CLI (a bot that
  *      switched CLI later, or a Codex App thread takeover that forces
  *      `codex-app`) must not be handed a model string meant for a different
  *      CLI.
- *   7. the model this session was last launched with (`session.model`, stamped
+ *   8. the model this session was last launched with (`session.model`, stamped
  *      by sessionAgentConfig on every spawn), as a last resort for exactly that
  *      mismatch case: it is the value that CLI actually ran with. Never
  *      consulted while the live config applies, which is what makes a dashboard
@@ -172,12 +201,21 @@ export function resolveSessionLaunchEffort(
   fallback: CodexReasoningEffort | undefined,
 ): CodexReasoningEffort | undefined {
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  const prior = resolveTopicReasoningEffort(ds.session, cliId, model, fallback);
+  // A saved Claude preference survives an incompatible launch model. Cold
+  // resume and in-worker restart both omit it until the model supports it.
+  const compatible = cliId === 'claude-code' && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
+    ? undefined : fallback;
+  const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
   if (pin && ds.session.dispatchLaunchSpec) return ds.session.dispatchLaunchSpec.effective.reasoningEffort;
-  if (!pin || !cliMatchesBot(ds.session, botCfg) || isPinSuspendedForAdopt(ds) || pin.model.toLowerCase() !== model?.toLowerCase() || !pin.effort) return prior;
-  return cliModelSupportsReasoningEffort(cliId, model, pin.effort) ? pin.effort
-    : prior && cliModelSupportsReasoningEffort(cliId, model, prior) ? prior : undefined;
+  if (!pin?.effort || !cliMatchesBot(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
+  // Claude gateways can assign different capabilities to case-distinct IDs.
+  const sameModel = cliId === 'claude-code' ? pin.model === model : pin.model.toLowerCase() === model?.toLowerCase();
+  if (!sameModel) return prior;
+  // Same keep-rule as config load: a pinned Codex level the table cannot refute
+  // was catalogue-verified by /modelpin; the worker's launch check decides.
+  return cliModelMayKeepReasoningEffort(cliId, model, pin.effort) ? pin.effort
+    : prior && cliModelMayKeepReasoningEffort(cliId, model, prior) ? prior : undefined;
 }
 
 /** All presentation surfaces describe the same resolved launch, never just the row. */
@@ -187,8 +225,9 @@ export function resolveSessionModelPinView(
 ) {
   const model = resolveSessionLaunchModel(ds, botCfg);
   const effort = resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
-  const currentEffort = resolveTopicReasoningEffort(ds.session, ds.session.cliId ?? botCfg?.cliId ?? '', ds.activeModel, undefined)
-    ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
+  const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
+  const currentEffort = cliId === 'claude-code' ? ds.activeReasoningEffort
+    : resolveTopicReasoningEffort(ds.session, cliId, ds.activeModel, undefined) ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
   return modelPinView(ds.session, botCfg, { spawnModelOverride: ds.spawnModelOverride, model, effort,
     currentModel: ds.activeModel, currentEffort, adopted: isPinSuspendedForAdopt(ds) });
 }

@@ -30,6 +30,7 @@ import {
   reclaimIdleWorkersForAdmission,
   reclaimIdleWorkersForAdmissionAsync,
   reclaimIdleWorkersForAdmissionAfterTurnDrain,
+  suspendSelectedIdleCandidatesAsync,
   DEFAULT_MAX_LIVE_WORKERS,
 } from '../src/core/idle-worker-sweeper.js';
 import {
@@ -153,7 +154,7 @@ describe('maintenance idle suspension', () => {
   });
 
   it('covers every resumable backend without depending on a TraeX-specific CLI', () => {
-    const entries = (['tmux', 'herdr', 'zellij', 'zmx', 'pty'] as const).map((backend) => {
+    const entries = (['tmux', 'herdr', 'zellij', 'zmx', 'hc', 'pty'] as const).map((backend) => {
       const session = ds(`old-${backend}`, backend, now - 8 * day);
       session.session.cliId = 'claude-code';
       session.initConfig.cliId = 'claude-code';
@@ -166,7 +167,7 @@ describe('maintenance idle suspension', () => {
     });
 
     expect(candidates.map(candidate => candidate.backendType)).toEqual([
-      'tmux', 'herdr', 'zellij', 'zmx',
+      'tmux', 'herdr', 'zellij', 'zmx', 'hc',
     ]);
     expect(candidates.every(candidate => candidate.processTypes.at(-1) === 'claude-code')).toBe(true);
   });
@@ -258,6 +259,27 @@ describe('maintenance idle suspension', () => {
     ['queued suspend generation', (d: any) => { d.pendingSuspendGeneration = 0; }],
     ['remote close state', (d: any) => { d.remoteCloseState = { phase: 'preparing', requestId: 'r' }; }],
     ['remote shutdown state', (d: any) => { d.remoteShutdownState = { phase: 'preparing', requestId: 'r' }; }],
+    ['queued backlog activation', (d: any) => { d.session.queued = true; }],
+    ['queued activation pending', (d: any) => { d.session.queuedActivationPending = true; }],
+    ['queued activation tail', (d: any) => { d.session.queuedActivationTail = [{ turnId: 't' }]; }],
+    ['initial start pending', (d: any) => { d.initialStartPending = true; }],
+    ['pending prompt', (d: any) => { d.pendingPrompt = 'hello'; }],
+    ['pending turn id', (d: any) => { d.pendingTurnId = 't'; }],
+    ['deferred schedule run', (d: any) => {
+      d.session.deferredScheduleRun = { taskId: 'task', turnId: 'turn', routingAnchor: 'a', createdAt: 'x' };
+    }],
+    ['deferred schedule undelivered', (d: any) => { d.deferredScheduleUndeliveredTurnId = 't'; }],
+    ['deferred schedule unconfirmed', (d: any) => { d.deferredScheduleUnconfirmedTurnId = 't'; }],
+    ['prompt cache keepalive', (d: any) => { d.promptCacheKeepalive = { pings: 1, idleSinceAt: now }; }],
+    ['idle auto compact arm', (d: any) => { d.idleAutoCompactArm = { at: now, busy: false }; }],
+    ['idle auto compact warm (enabled)', (d: any) => {
+      d.session.idleAutoCompact = { enabled: true };
+      d.idleAutoCompactWarmSince = now;
+    }],
+    ['accepted input', (d: any) => {
+      d.workerGeneration = 0;
+      d.acceptedInputTurns = new Map([['t', { workerGeneration: 0, turnId: 't', phase: 'native-submit', at: now }]]);
+    }],
   ] as const)('excludes a session with %s', (_label, mutate) => {
     const session = ds('unsettled', 'tmux', now - 8 * day);
     mutate(session);
@@ -265,6 +287,15 @@ describe('maintenance idle suspension', () => {
       olderThanMs: 7 * day,
       now,
     })).toEqual([]);
+  });
+
+  it('does not block on a warm idle-auto-compact clock while the feature is off', () => {
+    const session = ds('warm-off', 'tmux', now - 8 * day);
+    session.idleAutoCompactWarmSince = now - 60_000;
+    expect(selectIdleSuspendCandidates(new Map([['warm-off', session]]), {
+      olderThanMs: 7 * day,
+      now,
+    })).toHaveLength(1);
   });
 
   it('yields to the event loop once per candidate in the async batch sweep', async () => {
@@ -306,6 +337,57 @@ describe('maintenance idle suspension', () => {
       { candidate: expect.objectContaining({ sessionId: 'bbb' }), error: 'session_changed' },
     ]);
     expect(b.worker).not.toBe(null);
+  });
+
+  it('uses the same strict guard for the selected-candidate action loop', async () => {
+    const a = ds('sel-a', 'tmux', now - 9 * day);
+    const b = ds('sel-b', 'tmux', now - 8 * day);
+    const sessions = new Map<string, any>([['sel-a', a], ['sel-b', b]]);
+    __testOnly_setSuspendBackingVerifier((target: any) => {
+      if (target.session.sessionId === 'sel-a') {
+        b.session.deferredScheduleRun = {
+          taskId: 'task', turnId: 'turn', routingAnchor: 'a', createdAt: 'x',
+        };
+      }
+      return true;
+    });
+
+    const result = await suspendSelectedIdleCandidatesAsync(
+      sessions,
+      undefined,
+      { olderThanMs: 7 * day, now, reason: 'idle_spin' },
+      () => Promise.resolve(),
+    );
+
+    expect(result.suspended.map(c => c.sessionId)).toEqual(['sel-a']);
+    expect(result.failures).toEqual([
+      { candidate: expect.objectContaining({ sessionId: 'sel-b' }), error: 'session_changed' },
+    ]);
+    expect(b.worker).not.toBe(null);
+  });
+
+  it('stops the action loop per-candidate once shouldAbort flips (shutdown fence)', async () => {
+    // Candidates are ordered oldest-first: abort-a, then abort-b, then abort-c.
+    const a = ds('abort-a', 'tmux', now - 9 * day);
+    const b = ds('abort-b', 'tmux', now - 8 * day);
+    const c = ds('abort-c', 'tmux', now - 7 * day);
+    const sessions = new Map<string, any>([['abort-a', a], ['abort-b', b], ['abort-c', c]]);
+    let abortChecks = 0;
+    const shouldAbort = () => { abortChecks += 1; return abortChecks > 1; };
+
+    const result = await suspendSelectedIdleCandidatesAsync(
+      sessions,
+      undefined,
+      { olderThanMs: 7 * day, now, reason: 'idle_spin', shouldAbort },
+      () => Promise.resolve(),
+    );
+
+    // First candidate completes before the flag flips; the remaining two are
+    // never touched once shutdown is observed between candidates.
+    expect(result.suspended.map(item => item.sessionId)).toEqual(['abort-a']);
+    expect(a.worker).toBe(null);
+    expect(b.worker).not.toBe(null);
+    expect(c.worker).not.toBe(null);
   });
 });
 
@@ -353,7 +435,7 @@ describe('sweepIdleWorkers (per-bot count cap)', () => {
     expect(activeSessions.get('d').worker).not.toBe(null);
   });
 
-  it('suspends the oldest (by lastMessageAt) sessions down to the cap', () => {
+  it('falls back to last activity without an idle edge and suspends down to the cap', () => {
     const activeSessions = new Map<string, any>([
       ['a', ds('a', 'tmux', now - 90 * 60_000)],
       ['b', ds('b', 'herdr', now - 80 * 60_000)],
@@ -371,6 +453,19 @@ describe('sweepIdleWorkers (per-bot count cap)', () => {
     expect(activeSessions.get('b').worker).toBe(null);
     expect(activeSessions.get('c').worker).not.toBe(null);
     expect(activeSessions.get('f').worker).not.toBe(null);
+  });
+
+  it('prefers an already-idle worker over a long turn that just returned to the prompt', async () => {
+    const justFinished = ds('just-finished', 'tmux', now - 20 * 60_000);
+    justFinished.idleSinceAt = now - 4_000;
+    const alreadyIdle = ds('already-idle', 'tmux', now - 10 * 60_000);
+    alreadyIdle.idleSinceAt = now - 8 * 60_000;
+    const activeSessions = new Map([['just-finished', justFinished], ['already-idle', alreadyIdle]]);
+
+    expect(await sweepIdleWorkersAsync(activeSessions, { maxLiveWorkers: 1, now })).toEqual([
+      { sessionId: 'already-idle', reason: 'live_worker_cap' },
+    ]);
+    expect(justFinished.worker).not.toBe(null);
   });
 
   it('skips an idle session with durable Codex App dispatch ownership and suspends the next candidate', () => {
@@ -698,7 +793,7 @@ describe('sweepIdleWorkers (per-bot idle TTL)', () => {
       ['old1', { ...ds('old1', 'tmux', now - 100 * 60_000), idleSinceAt: now - 5 * 60_000 }],
       ['old2', { ...ds('old2', 'herdr', now - 90 * 60_000), idleSinceAt: now - 5 * 60_000 }],
       ['mid', { ...ds('mid', 'zellij', now - 80 * 60_000), idleSinceAt: now - 5 * 60_000 }],
-      ['ttlNew', { ...ds('ttlNew', 'tmux', now - 10 * 60_000), idleSinceAt: now - 45 * 60_000 }],
+      ['ttlNew', { ...ds('ttlNew', 'tmux', now - 4 * 60_000), idleSinceAt: now - 45 * 60_000 }],
       ['new', { ...ds('new', 'zmx', now - 5 * 60_000), idleSinceAt: now - 2 * 60_000 }],
     ]);
 

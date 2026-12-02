@@ -143,6 +143,22 @@ describe('parseSetupCommand', () => {
     expect(() => parseSetupCommand(['edit', 'botmux-0', '--switch-account'])).toThrow(/add --create-app 或 configure/);
   });
 
+  it('parses local bot creation and rejects Feishu-only flags', () => {
+    expect(parseSetupCommand([
+      'add', '--local', '--name', '研究室', '--cli', 'codex', '--default-working-dir', '~', '--json',
+    ])).toMatchObject({
+      action: 'add',
+      local: true,
+      createApp: false,
+      openPlatformAuto: false,
+      json: true,
+      flags: { name: '研究室', cli: 'codex', defaultWorkingDir: '~' },
+    });
+    expect(() => parseSetupCommand(['add', '--local', '--app-id', 'cli_x'])).toThrow(/--local/);
+    expect(() => parseSetupCommand(['add', '--local', '--create-app'])).toThrow(/--local/);
+    expect(() => parseSetupCommand(['add', '--local', '--allowed-users', 'a@b.com'])).toThrow(/--local/);
+  });
+
   it('rejects ambiguous create-app credential combinations and app-name without creation', () => {
     expect(() => parseSetupCommand(['add', '--create-app', '--app-id', 'cli_x'])).toThrow(/不能与 --app-id/);
     expect(() => parseSetupCommand(['add', '--app-name', 'Bot'])).toThrow(/必须与 add --create-app/);
@@ -325,6 +341,17 @@ describe('buildBotFromAddFlags', () => {
     expect(buildBotFromAddFlags({ ...REQUIRED, showInTeam: 'true' }).showInTeam).toBeUndefined();
   });
 
+  it('parses --fold-background-updates, stores only explicit true, and keeps default false unstored', () => {
+    expect(parseSetupCommand(['add', '--app-id', 'cli_1', '--app-secret', 'sec', '--allowed-users', 'a@b.com', '--fold-background-updates', 'true']))
+      .toMatchObject({ action: 'add', flags: { foldBackgroundUpdates: 'true' } });
+    expect(parseSetupCommand(['edit', 'cli_1', '--fold-background-updates', 'false']))
+      .toMatchObject({ action: 'edit', flags: { foldBackgroundUpdates: 'false' } });
+    expect(buildBotFromAddFlags({ ...REQUIRED, foldBackgroundUpdates: 'true' }).foldBackgroundUpdates).toBe(true);
+    expect(buildBotFromAddFlags({ ...REQUIRED, foldBackgroundUpdates: 'false' }).foldBackgroundUpdates).toBeUndefined();
+    expect(editInputFromFlags({ foldBackgroundUpdates: 'true' })).toEqual({ foldBackgroundUpdates: 'true' });
+    expect(SETUP_CLI_USAGE).toContain('--fold-background-updates');
+  });
+
   it('stores lang when specified', () => {
     expect(buildBotFromAddFlags({ ...REQUIRED, lang: 'en' }).lang).toBe('en');
     expect(buildBotFromAddFlags({ ...REQUIRED, lang: 'zh' }).lang).toBe('zh');
@@ -417,6 +444,11 @@ describe('editInputFromFlags', () => {
     expect(editInputFromFlags({ cliRuntime: '-' })).toEqual({ cliRuntime: null });
   });
 
+  it('rejects JSON null as an add/edit runtime instead of treating it as a clear', () => {
+    expect(() => editInputFromFlags({ cliRuntime: 'null' })).toThrow(/--cli-runtime 必须是 JSON 对象或 -/);
+    expect(editInputFromFlags({ cliRuntime: '-' })).toEqual({ cliRuntime: null });
+  });
+
   it('clears a stored runtime when an edit switches to a non-Codex CLI', () => {
     const base = {
       larkAppId: 'cli_x',
@@ -457,6 +489,18 @@ describe('editInputFromFlags', () => {
     expect(updated.cliId).toBe('traex');
     expect(updated.cliLaunchMode).toBe('forge-traex');
     expect(updated.cliPathOverride).toBeUndefined();
+  });
+});
+
+describe('local identity edit guard shared by scripted and interactive setup', () => {
+  it('rejects changing or clearing the id while allowing other edits', () => {
+    const local = { larkAppId: 'local_lab', apiOnly: true, localIdentity: true, cliId: 'riff' };
+    expect(() => applyBotConfigEdits(local, editInputFromFlags({ appId: 'cli_changed' })))
+      .toThrow(/本地机器人 id 不可修改/);
+    expect(() => applyBotConfigEdits(local, editInputFromFlags({ appId: '-' })))
+      .toThrow(/本地机器人 id 不可修改/);
+    const edited = applyBotConfigEdits(local, editInputFromFlags({ appId: 'local_lab', model: 'next' }));
+    expect(edited).toMatchObject({ larkAppId: 'local_lab', apiOnly: true, localIdentity: true, model: 'next' });
   });
 });
 

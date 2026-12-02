@@ -141,6 +141,8 @@ import {
   getSessionCost,
   getSessionUsageSnapshot,
   getSessionTokenUsage,
+  getSessionUsageRecovery,
+  MAX_USAGE_TRANSCRIPT_BYTES,
   __resetSessionUsageCachesForTest,
   type SessionCost,
 } from '../src/core/cost-calculator.js';
@@ -501,6 +503,71 @@ describe('getSessionTokenUsage', () => {
       cwd: '/tmp',
       fresh: true,
     }).context).toEqual({ usedTokens: 227 });
+  });
+
+  it('flags contextCompactResetPending when the latest compact_boundary postdates the last context usage', () => {
+    // The post-/compact window: the pre-compact turn's 265,921 is still the
+    // last native context measurement, and the compact_boundary marker is the
+    // later line. The statusline all-zero frame in this window keeps the same
+    // session identity, so aggregation needs this order signal to suppress the
+    // stale fallback instead of restoring 265,921.
+    const compactBoundary = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      timestamp: '2026-12-01T07:56:29.867Z',
+      compactMetadata: { trigger: 'manual' },
+    });
+    setupJsonl([
+      assistantLine({ input: 1_000, output: 123, cacheRead: 264_921 }),
+      compactBoundary,
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    // The fold intentionally preserves the last measurement across the marker.
+    expect(snap.context).toEqual({ usedTokens: 265_921 });
+    expect(snap.contextCompactResetPending).toBe(true);
+  });
+
+  it('clears contextCompactResetPending once a post-compact context usage is folded', () => {
+    const compactBoundary = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      timestamp: '2026-12-01T07:56:29.867Z',
+      compactMetadata: { trigger: 'auto' },
+    });
+    setupJsonl([
+      assistantLine({ input: 1_000, output: 123, cacheRead: 264_921 }),
+      compactBoundary,
+      assistantLine({ input: 500, output: 40, cacheRead: 46_606 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(snap.context).toEqual({ usedTokens: 47_106 });
+    expect(snap.contextCompactResetPending).toBe(false);
+  });
+
+  it('leaves contextCompactResetPending false for a transcript without compact boundaries', () => {
+    setupJsonl([
+      assistantLine({ input: 100, output: 50, cacheRead: 20, cacheCreate: 5 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(snap.contextCompactResetPending).toBe(false);
   });
 
   it('reports the latest user turn delta (turnTokens) separate from the cumulative total', () => {
@@ -1529,5 +1596,69 @@ describe('getSessionTokenUsage', () => {
       turns: 2,
       model: 'claude-sonnet-4-20250514',
     });
+  });
+});
+
+describe('usage recovery checkpoints', () => {
+  it.each(['codex', 'traex'] as const)('recovers %s dates and model switches only from an exact baseline', cliId => {
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/tmp/recovery.jsonl');
+    vi.mocked(findTraexRolloutBySessionId).mockReturnValue('/tmp/recovery.jsonl');
+    const query = { cliId, sessionId: 'bot', cliSessionId: 'native' };
+    const checkpoint = (input: number, timestamp: string) => JSON.stringify({ timestamp,
+      type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: {
+        input_tokens: input, output_tokens: 0, cached_input_tokens: 0,
+      } } } });
+    const snapshot = (input: number) => ({ in: input, out: 0, inputTokens: input, outputTokens: 0,
+      cacheReadTokens: 0, cacheCreateTokens: 0, model: 'b', turns: 0 });
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockReturnValue([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'a' } }),
+      checkpoint(100, '2026-01-01T10:00:00Z'),
+      checkpoint(150, '2026-01-01T23:00:00Z'),
+      JSON.stringify({ type: 'turn_context', payload: { model: 'b' } }),
+      checkpoint(200, '2026-01-02T01:00:00Z'), '',
+    ].join('\n'));
+    expect(getSessionUsageRecovery(query, snapshot(100), snapshot(200))?.map(p =>
+      [p.at.toISOString(), p.usage.model, p.usage.inputTokens])).toEqual([
+        ['2026-01-01T23:00:00.000Z', 'a', 150], ['2026-01-02T01:00:00.000Z', 'b', 200],
+      ]);
+    expect(getSessionUsageRecovery(query, snapshot(125), snapshot(200))).toBeNull();
+    expect(getSessionUsageRecovery(query, snapshot(100), snapshot(250))).toBeNull();
+    vi.mocked(readFileSync).mockReturnValue([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'a' } }),
+      checkpoint(100, '2026-01-02T10:00:00Z'), checkpoint(200, '2026-01-01T23:00:00Z'), '',
+    ].join('\n'));
+    expect(getSessionUsageRecovery(query, snapshot(100), snapshot(200))).toBeNull();
+  });
+
+  it('fails closed before recovery exceeds the shared transcript scan budget', () => {
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/tmp/recovery.jsonl');
+    const query = { cliId: 'codex' as const, sessionId: 'bot', cliSessionId: 'native' };
+    const checkpoint = (input: number, timestamp: string) => JSON.stringify({ timestamp,
+      type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: {
+        input_tokens: input, output_tokens: 0, cached_input_tokens: 0,
+      } } } });
+    const snapshot = (input: number) => ({ in: input, out: 0, inputTokens: input, outputTokens: 0,
+      cacheReadTokens: 0, cacheCreateTokens: 0, model: 'a', turns: 0 });
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockReturnValue([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'a' } }),
+      checkpoint(100, '2026-01-01T10:00:00Z'),
+      checkpoint(150, '2026-01-01T11:00:00Z'), '',
+    ].join('\n'));
+    const defaultStat = vi.mocked(statSync).getMockImplementation()!;
+    try {
+      vi.mocked(statSync).mockImplementation((path: any) => {
+        const stat = defaultStat(path);
+        return path === '/tmp/recovery.jsonl'
+          ? { ...stat, size: MAX_USAGE_TRANSCRIPT_BYTES + 1 } as any
+          : stat;
+      });
+      // The small in-memory fixture would recover 50 if the scanner were allowed
+      // to run; the enlarged stat proves the byte guard fails before that work.
+      expect(getSessionUsageRecovery(query, snapshot(100), snapshot(150))).toBeNull();
+    } finally {
+      vi.mocked(statSync).mockImplementation(defaultStat);
+    }
   });
 });

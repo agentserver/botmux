@@ -26,6 +26,7 @@ import { discardStagedExplainer, readStagedExplainer, stageBoardExplainer } from
 import { BOARD_EXPLAINERS_PER_ATTACH, normalizeBoardFileName } from './files.js';
 import {
   formatHintNotice,
+  formatHintNoticeCard,
   formatHintPrompt,
   formatHintTurnId,
   parseCloseWhenSpec,
@@ -38,7 +39,20 @@ import {
 import { formatChatLookupFailures, lookupProvesChatNotFound, type ChatLookupResult } from './chat-lookup.js';
 import { ChatTaskReader, type ChatTaskReaderDeps } from './chat-task-reader.js';
 import {
+  OWNER_BOARD_DECIDABLE_STATES,
+  OWNER_BOARD_EVENT_LIMIT,
+  OWNER_BOARD_REQUEST_ID_RE,
+  ownerBoardAskKey,
+  ownerBoardView,
+  type OwnerBoardDecideInput,
+  type OwnerBoardDecideResult,
+  type OwnerBoardItem,
+  type OwnerBoardItemDetail,
+  type OwnerBoardSteward,
+} from './owner-api.js';
+import {
   formatTaskNotice,
+  formatTaskNoticeCard,
   formatTaskPrompt,
   itemChatIds,
   itemTaskHint,
@@ -49,12 +63,15 @@ import {
   type TaskNoticeEntry,
 } from './chat-task.js';
 import {
+  DECISION_CARD_ACTION_CLOSE,
   DECISION_CARD_ACTION_NOTE,
   DECISION_CARD_ACTION_PICK,
   DecisionCards,
   cardNoteText,
   decisionAskKey,
 } from './card.js';
+import { draftAskKey } from './ask-key.js';
+import { parseParentSpec } from './overview.js';
 import {
   BOARD_STATE_LABELS,
   CHAT_REF_PATTERN,
@@ -63,6 +80,7 @@ import {
   composeStewardGuide,
   effectivePrimaryChat,
   formatBatchEcho,
+  formatBatchEchoCard,
   formatBatchMessage,
   splitEchoText,
   formatBoardTurnId,
@@ -87,6 +105,7 @@ import {
   type BoardItem,
   type BoardLink,
   type BoardOption,
+  type BoardState,
   type BoardUnlink,
   type BoardView,
   type StewardConfig,
@@ -110,7 +129,7 @@ export interface DecisionBoardServiceDeps {
     turnId: string;
     prompt: string;
     /** 管家群里的回显：逐项内容的文本（已按单条上限拆好）与附图，按顺序发。 */
-    announcement: { texts: string[]; images: LarkAttachment[] };
+    announcement: { texts: string[]; images: LarkAttachment[]; /** 首条文本的紧凑卡片版；失败时回退 texts[0]。 */ card?: string };
     attachments: LarkAttachment[];
     ownerOpenId?: string;
     ownerName?: string;
@@ -219,6 +238,10 @@ export interface BoardCliRequest {
   nextCheck?: unknown;
   /** `--dismiss-hint`：收起当前提示。 */
   dismissHint?: unknown;
+  /** `--parent 12 | none`：挂到另一项下面当子任务 / 取消。 */
+  parent?: unknown;
+  /** `--waiting-on "<在等谁>" | none` */
+  waitingOn?: unknown;
 }
 
 /** 建项缺群时的报错：写清楚三种写法（管家照着改命令即可）。 */
@@ -486,6 +509,17 @@ export class DecisionBoardService {
       patch.nextCheckAt = parsed;
     }
     if (req.dismissHint === true) patch.dismissHint = true;
+    if (req.parent !== undefined) {
+      if (typeof req.parent !== 'string') throw new BoardError('invalid_parent', '--parent 必须是字符串');
+      const parsed = parseParentSpec(req.parent);
+      if (parsed !== null && typeof parsed === 'object') throw new BoardError('invalid_parent', parsed.error);
+      patch.parentSeq = parsed;
+    }
+    if (req.waitingOn !== undefined) {
+      if (typeof req.waitingOn !== 'string') throw new BoardError('invalid_waiting_on', '--waiting-on 必须是字符串');
+      const value = req.waitingOn.trim();
+      patch.waitingOn = !value || value.toLowerCase() === 'none' ? null : value;
+    }
     if (req.clearAsk === true) {
       patch.question = null;
       patch.options = [];
@@ -603,7 +637,11 @@ export class DecisionBoardService {
         const items = store.listItems(app, view).map(i => ({
           seq: i.seq, title: i.title, state: i.state, stateLabel: BOARD_STATE_LABELS[this.deps.locale()][i.state],
           ...(i.stage ? { stage: i.stage } : {}), ...(i.key ? { key: i.key } : {}), ...(i.repo ? { repo: i.repo } : {}),
-          pendingDecisions: i.pendingDecisions, updatedAt: i.updatedAt, ...this.itemLinks(i.seq),
+          pendingDecisions: i.pendingDecisions, updatedAt: i.updatedAt, lastActivityAt: i.lastActivityAt, ownActivityAt: i.ownActivityAt,
+          ...(i.nextCheckAt !== undefined ? { nextCheckAt: i.nextCheckAt } : {}),
+          ...(i.waitingOn ? { waitingOn: i.waitingOn } : {}),
+          ...(i.parent ? { parentSeq: i.parent.seq } : {}), ...(i.childStats ? { childStats: i.childStats } : {}),
+          ...this.itemLinks(i.seq),
           ...this.chatState(i, i.links),
           ...(this.withVisibleHint(i).hint ? { hint: i.hint } : {}),
         }));
@@ -614,8 +652,12 @@ export class DecisionBoardService {
         const detail = store.detail(app, seq)!;
         return {
           item: this.itemOut(seq),
+          ...(detail.parent ? { parent: detail.parent } : {}),
+          ...(detail.children.length ? { children: detail.children, childStats: detail.childStats } : {}),
+          lastActivityAt: detail.lastActivityAt,
           links: this.renderLinks(detail.links, detail.item.primaryChat),
-          events: detail.events.slice(0, 30).map(e => ({ at: e.at, actor: e.actor, kind: e.kind, text: e.text,
+          // owner 没提交的草稿（收进历史留底的）不给管家看：草稿点提交才发给管家。
+          events: detail.events.filter(e => e.kind !== 'draft').slice(0, 30).map(e => ({ at: e.at, actor: e.actor, kind: e.kind, text: e.text,
             ...(e.batchId ? { batchId: e.batchId } : {}), ...(e.fileIds.length ? { files: e.fileIds.length } : {}) })),
           pendingDecisions: detail.pendingDecisions,
         };
@@ -744,8 +786,23 @@ export class DecisionBoardService {
     };
   }
 
+  /**
+   * 列表、详情、提交之前：不再算待提交的草稿先收进历史（旧构建留下的、已结束事项上的老草稿）。
+   * 列表和详情是读接口：收的时候写失败（库被别的管家 daemon 锁着等）只记日志、照常读——listDrafts 按状态挡掉了
+   * 已结束事项上的，下次打开再收；提交之前必须收成功（strict），否则不提交。
+   */
+  private reconcileDrafts(opts: { strict?: boolean } = {}): void {
+    try {
+      this.store().reconcileDrafts(this.appId, { locale: this.deps.locale() });
+    } catch (error) {
+      if (opts.strict) throw error;
+      this.deps.log('warn', `[decision-board] reconcile drafts failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   list(view: BoardView, author: string, query?: string) {
     const store = this.store();
+    this.reconcileDrafts();
     return {
       ...this.meta(),
       items: store.listItems(this.appId, view, { author, query }).map(i => ({
@@ -759,10 +816,13 @@ export class DecisionBoardService {
 
   detail(seq: number, author: string) {
     const store = this.store();
+    this.reconcileDrafts();
     const detail = store.detail(this.appId, seq, author);
     if (!detail) throw new BoardError('item_not_found', `没有 #${seq}`);
     return {
       ...detail,
+      // 页面存草稿时带回来：这一轮拍板之后变了（草稿已收进历史），迟到的保存会被拒（draft_outdated）。
+      draftAskKey: draftAskKey(detail.item),
       item: this.withVisibleHint(this.withoutStaleReason(detail.item, detail.links)),
       links: this.renderLinks(detail.links, detail.item.primaryChat),
       missingChat: itemMissingChat(detail.item, detail.links),
@@ -879,6 +939,7 @@ export class DecisionBoardService {
       channel: 'task',
       prompt: formatTaskPrompt(entries, this.deps.locale()),
       notice: formatTaskNotice(entries, this.deps.locale()),
+      card: formatTaskNoticeCard(entries, this.deps.locale()),
     });
     if (!sent) this.retryTaskChats(entries.map(e => e.hint.chatId));
     else this.deps.log('info', `[decision-board] task alert: notified ${sent}`);
@@ -891,11 +952,19 @@ export class DecisionBoardService {
     this.scheduleTaskFlush();
   }
 
+  /** Owner-only UI action; never calls submit, submitCard, deliverBatch or deliver. */
+  closeInChat(seq: number, baseRev: number, actorRef: string) {
+    this.requireSteward();
+    const result = this.store().closeInChat(this.appId, seq, baseRev, actorRef, undefined, this.deps.locale());
+    this.syncCard(seq);
+    return result;
+  }
+
   markSeen(seq: number): void {
     this.store().markSeen(this.appId, seq);
   }
 
-  putDraft(seq: number, author: string, body: { choice?: unknown; text?: unknown; fileIds?: unknown; baseRev?: unknown }) {
+  putDraft(seq: number, author: string, body: { choice?: unknown; text?: unknown; fileIds?: unknown; baseRev?: unknown; askKey?: unknown; archive?: unknown }) {
     const fileIds = Array.isArray(body.fileIds) ? body.fileIds.filter((x): x is string => typeof x === 'string') : [];
     const baseRev = typeof body.baseRev === 'number' && Number.isSafeInteger(body.baseRev) ? body.baseRev : 0;
     const draft = this.store().putDraft(this.appId, seq, author, {
@@ -903,7 +972,9 @@ export class DecisionBoardService {
       text: typeof body.text === 'string' ? body.text : '',
       fileIds,
       baseRev,
-    });
+      ...(typeof body.askKey === 'string' ? { askKey: body.askKey } : {}),
+      ...(body.archive === true ? { archive: true } : {}),
+    }, undefined, this.deps.locale());
     return { draft: draft ?? null };
   }
 
@@ -927,6 +998,8 @@ export class DecisionBoardService {
   }
 
   async submit(input: { author: string; submitter?: string; authorName?: string; nonce: string; items: Array<{ seq: number; draftUpdatedAt: number }> }) {
+    // 确认框打开之后这一项被改掉的：草稿先收进历史，下面按「草稿已经不在了」拒，不把写给旧问题的决定发出去。
+    this.reconcileDrafts({ strict: true });
     const res = this.store().submit(this.appId, input);
     if (!res.duplicate) for (const d of res.decisions) this.syncCard(d.seq);
     if (res.duplicate && (res.batch.delivery === 'delivered' || res.batch.delivery === 'dispatched')) {
@@ -1047,6 +1120,148 @@ export class DecisionBoardService {
     }
   }
 
+  // ─── 本机外部客户端（botmux owner-board，host HMAC）──────────────────────────
+
+  private ownerSteward(): OwnerBoardSteward {
+    const steward = this.deps.steward();
+    return { enabled: steward?.enabled === true, ready: stewardReady(steward), ...(steward?.chatId ? { chatId: steward.chatId } : {}) };
+  }
+
+  private ownerItem(item: BoardItem, links: BoardLink[], pendingDecisions: number): OwnerBoardItem {
+    const store = this.store();
+    const rendered = this.renderLinks(links, item.primaryChat);
+    const primary = effectivePrimaryChat(links, item.primaryChat);
+    const latest = store.latestDecision(this.appId, item.seq);
+    const latestBatch = latest ? store.getBatch(this.appId, latest.batchId) : undefined;
+    return {
+      seq: item.seq,
+      ...(item.key ? { key: item.key } : {}),
+      title: item.title,
+      state: item.state,
+      stateLabel: BOARD_STATE_LABELS[this.deps.locale()][item.state],
+      ...(item.stage ? { stage: item.stage } : {}),
+      ...(item.kind ? { kind: item.kind } : {}),
+      ...(item.repo ? { repo: item.repo } : {}),
+      ...(item.summary ? { summary: item.summary } : {}),
+      ...(item.question ? { question: item.question } : {}),
+      options: item.options.map(o => ({ key: o.key, label: o.label, ...(o.effect ? { effect: o.effect } : {}) })),
+      ...(item.recommend ? { recommend: item.recommend } : {}),
+      ...(item.recommendReason ? { recommendReason: item.recommendReason } : {}),
+      askKey: ownerBoardAskKey(item),
+      rev: item.rev,
+      ...(item.parentSeq !== undefined ? { parentSeq: item.parentSeq } : {}),
+      ...(item.waitingOn ? { waitingOn: item.waitingOn } : {}),
+      ...(primary ? { primaryChatId: primary.ref } : {}),
+      links: rendered.map(l => ({ kind: l.kind, ref: l.ref, text: l.text, ...(l.url ? { url: l.url } : {}), ...(l.primary ? { primary: true as const } : {}) })),
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      stateAt: item.stateAt,
+      ...this.itemLinks(item.seq),
+      pendingDecisions,
+      ...(latest && latestBatch && latestBatch.createdAt >= item.stateAt ? {
+        lastDecision: {
+          batchId: latest.batchId,
+          ...(latest.choice ? { choice: latest.choice } : {}),
+          text: latest.text,
+          submittedAt: latestBatch.createdAt,
+          delivery: latestBatch.delivery,
+          handled: latest.handledAt !== undefined,
+        },
+      } : {}),
+    };
+  }
+
+  /** 列出事项（按状态筛）；只认开着管家的 bot，没开时不建库。 */
+  ownerList(states: readonly BoardState[], query?: string) {
+    this.requireSteward();
+    const store = this.store();
+    const wanted = new Set(states);
+    const items = store.listItems(this.appId, ownerBoardView(states), query ? { query } : {})
+      .filter(i => wanted.has(i.state))
+      .map(i => this.ownerItem(i, i.links, i.pendingDecisions));
+    return { larkAppId: this.appId, steward: this.ownerSteward(), counts: store.counts(this.appId), states: [...states], items };
+  }
+
+  ownerDetail(seq: number): { larkAppId: string; steward: OwnerBoardSteward; item: OwnerBoardItemDetail } {
+    this.requireSteward();
+    const store = this.store();
+    const detail = store.detail(this.appId, seq);
+    if (!detail) throw new BoardError('item_not_found', `没有 #${seq}`);
+    const item = this.withoutStaleReason(detail.item, detail.links);
+    return {
+      larkAppId: this.appId,
+      steward: this.ownerSteward(),
+      item: {
+        ...this.ownerItem(item, detail.links, detail.pendingDecisions.length),
+        ...(item.progress ? { progress: item.progress } : {}),
+        ...(item.noChatReason ? { noChatReason: item.noChatReason } : {}),
+        // owner 没提交的草稿不往外给：这个接口在管家会话里也调得通（只拦 decide），草稿点提交才发给管家。
+        events: detail.events.filter(e => e.kind !== 'draft').slice(0, OWNER_BOARD_EVENT_LIMIT).map(e => ({
+          at: e.at, actor: e.actor, kind: e.kind, text: e.text, ...(e.batchId !== undefined ? { batchId: e.batchId } : {}),
+        })),
+      },
+    };
+  }
+
+  /**
+   * 提交一项决定：一项一批、不经草稿，之后与网页提交、卡片点击同一条 deliverBatch 投递。
+   * requestId 是幂等键：同一个 requestId 重试返回同一个批次，那一批没送达时顺带重投（同一个回合 id）。
+   */
+  async ownerDecide(input: OwnerBoardDecideInput): Promise<OwnerBoardDecideResult> {
+    if (!stewardReady(this.deps.steward())) throw new BoardError('not_steward', '本 Bot 未开启管家或没选管家群（Dashboard → Bot 配置 → 管家）');
+    if (typeof input.requestId !== 'string' || !OWNER_BOARD_REQUEST_ID_RE.test(input.requestId)) {
+      throw new BoardError('invalid_request_id', 'requestId 要 8～64 个字母、数字、_ 或 -');
+    }
+    if (typeof input.askKey !== 'string' || !input.askKey) throw new BoardError('ask_key_required', '要带上列表里这一项的 askKey');
+    if (input.choice !== undefined && typeof input.choice !== 'string') throw new BoardError('invalid_choice', 'choice 要是选项键');
+    if (input.text !== undefined && typeof input.text !== 'string') throw new BoardError('invalid_text', 'text 要是字符串');
+    const askKey = input.askKey;
+    const choice = input.choice?.trim() || undefined;
+    const text = (input.text ?? '').replace(/\r\n/g, '\n');
+    const store = this.store();
+    const res = store.submitLocal(this.appId, {
+      seq: input.seq,
+      ...(choice ? { choice } : {}),
+      text,
+      submitter: 'local',
+      nonce: `local:${input.requestId}`,
+      verify: current => {
+        if (!OWNER_BOARD_DECIDABLE_STATES.includes(current.state)) throw new BoardError('item_not_awaiting', `#${current.seq} 已经不在待拍板 / 待验收了`);
+        if (ownerBoardAskKey(current) !== askKey) throw new BoardError('ask_changed', `#${current.seq} 的问题、选项或状态刚改过，刷新后再提交`);
+      },
+    });
+    const decision = res.decision;
+    if (res.duplicate && (decision.seq !== input.seq || (decision.choice ?? undefined) !== choice || decision.text !== text)) {
+      throw new BoardError('request_id_reused', '这个 requestId 已经用来提交过别的决定了');
+    }
+    if (!res.duplicate) this.syncCard(input.seq);
+    // 已执行或已被后来的决定作废的不再投（投过去只会是一条「不用执行」）。
+    const settled = decision.handledAt !== undefined || decision.supersededBy !== undefined;
+    let batch = res.batch;
+    if (!settled && batch.delivery !== 'delivered') {
+      if (batch.delivery === 'dispatched' && this.delivering.has(batch.id)) {
+        // 本进程正在投这一批：不判死、不重投，等它自己收敛。
+      } else {
+        // 上一轮进程死在投递途中的 dispatched 先按现有规则收敛成 failed，再用同一个回合 id 投。
+        if (batch.delivery === 'dispatched') this.settleInterruptedBatch(store, batch);
+        batch = await this.deliverBatch(batch.id);
+      }
+    }
+    const after = store.batchDecisions(this.appId, batch.id).find(d => d.seq === input.seq) ?? decision;
+    return {
+      duplicate: res.duplicate,
+      decision: {
+        seq: after.seq,
+        ...(after.choice ? { choice: after.choice } : {}),
+        text: after.text,
+        handled: after.handledAt !== undefined,
+        ...(after.supersededBy !== undefined ? { supersededBy: after.supersededBy } : {}),
+      },
+      batch: { id: batch.id, delivery: batch.delivery, ...(batch.error ? { error: batch.error } : {}) },
+      supersedes: res.supersedes,
+    };
+  }
+
   // ─── 飞书拍板卡片 ─────────────────────────────────────────────────────────
 
   /**
@@ -1079,6 +1294,14 @@ export class DecisionBoardService {
     if (click.messageId && !cards.isCurrentCard(seq, click.messageId)) {
       const r = cards.render(seq, 'replaced');
       return { toast: { type: 'warning', content: T.replaced }, ...(r ? { card: r.card } : {}) };
+    }
+    // Close is separate from the form. Ignore all key/note fields and never return a delivery callback.
+    if (v.action === DECISION_CARD_ACTION_CLOSE) {
+      if (item.state !== 'decide') return refreshed(T.notDeciding);
+      if (v.ask !== decisionAskKey(item) || Number(v.rev) !== item.rev) return refreshed(T.stale);
+      this.closeInChat(seq, item.rev, click.operatorUnionId && /^[A-Za-z0-9_-]{1,128}$/.test(click.operatorUnionId)
+        ? `u:${click.operatorUnionId}` : 'owner');
+      return refreshed(this.deps.locale() === 'en' ? 'Closed; no further decision needed' : '已关闭，无需再拍板', 'info');
     }
     const choice = v.action === DECISION_CARD_ACTION_PICK && typeof v.key === 'string' && v.key ? v.key : undefined;
     if (v.action !== DECISION_CARD_ACTION_PICK && v.action !== DECISION_CARD_ACTION_NOTE) return { toast: { type: 'warning', content: T.unavailable } };
@@ -1191,6 +1414,7 @@ export class DecisionBoardService {
         channel: 'hint',
         prompt: formatHintPrompt(entries, locale),
         notice: formatHintNotice(entries, locale),
+        card: formatHintNoticeCard(entries, locale),
       });
     }
     if (summary.marked || summary.cleared || notified) {
@@ -1211,7 +1435,7 @@ export class DecisionBoardService {
     keys: Array<{ seq: number; key: string; chat?: string }>,
     round: number,
     locale: Locale,
-    content: { channel: NoticeChannel; prompt: string; notice: string },
+    content: { channel: NoticeChannel; prompt: string; notice: string; card?: string },
   ): Promise<number> {
     const steward = this.deps.steward();
     if (!stewardReady(steward)) return 0;
@@ -1237,7 +1461,12 @@ export class DecisionBoardService {
         await this.deps.deliver({
           turnId,
           prompt: content.prompt,
-          announcement: { texts: splitEchoText(content.notice), images: [] },
+          // 子任务提醒是给管家会话消费的核对输入，看板本身已经记录了同一份结果。
+          // 再往主人私聊顶部投一条横幅/卡片只会把真正的交办和结论顶下去，所以这一类
+          // 只投提示、不投可见回显；巡检的关闭/推进提示仍照原样可见。
+          announcement: content.channel === 'task'
+            ? { texts: [], images: [] }
+            : { texts: splitEchoText(content.notice), images: [], ...(content.card ? { card: content.card } : {}) },
           attachments: [],
           chatId: steward.chatId,
           sessionTitle: locale === 'en' ? 'Steward' : '管家',
@@ -1300,7 +1529,11 @@ export class DecisionBoardService {
     const dir = this.deps.batchAttachmentsDir(batchId);
     const entries = decisions.map(d => {
       const item = store.getItem(app, d.seq);
-      const option = item?.options.find(o => o.key === d.choice);
+      const links = this.itemLinks(d.seq);
+      const itemLink = links.appLink ?? links.url;
+      // 排队期间管家改了问题或选项：同一个选项键可能换了意思，不附现在的原文、不标推荐。
+      const optionsChanged = !!item && !!d.choice && !!d.askKey && d.askKey !== decisionAskKey(item);
+      const option = optionsChanged ? undefined : item?.options.find(o => o.key === d.choice);
       const chat = item ? this.chatState(item, store.links(app, d.seq)).mainChat : undefined;
       for (const fid of d.fileIds) {
         const found = store.getFile(app, fid);
@@ -1322,8 +1555,9 @@ export class DecisionBoardService {
         ...(item?.stage ? { stage: item.stage } : {}),
         ...(d.choice ? { choice: d.choice } : {}),
         ...(option ? { choiceLabel: option.label } : {}),
-        recommended: !!d.choice && item?.recommend === d.choice,
-        ...(batch.source === 'card' ? { source: 'card' as const } : {}),
+        recommended: !optionsChanged && !!d.choice && item?.recommend === d.choice,
+        ...(optionsChanged ? { optionsChanged: true } : {}),
+        ...(batch.source ? { source: batch.source } : {}),
         ...(() => {
           const detail = store.supersededDetail(app, batchId, d.seq);
           const settled = detail.filter(x => x.settled).map(x => x.batchId);
@@ -1333,6 +1567,7 @@ export class DecisionBoardService {
         ...(d.supersededBy !== undefined ? { supersededBy: d.supersededBy } : {}),
         text: d.text,
         fileCount: d.fileIds.length,
+        ...(itemLink ? { link: itemLink } : {}),
         ...(chat?.url ? { primaryChat: { text: chat.text, url: chat.url } } : {}),
       };
     });
@@ -1346,17 +1581,22 @@ export class DecisionBoardService {
     });
     let sessionId: string | undefined;
     try {
+      const echo = {
+        header: this.deps.banner({ batchId, count: decisions.length, locale }),
+        entries,
+        locale,
+      };
+      const echoTexts = splitEchoText(formatBatchEcho(echo));
+      // 长说明不截断：卡片放不下时完整沿用既有纯文本拆条。
+      const echoCard = echoTexts.length === 1 ? formatBatchEchoCard(echo) : undefined;
       const res = await this.deps.deliver({
         turnId,
         prompt,
         announcement: {
           // 群里看到的就是 owner 提交的内容：与批次消息同一份逐项文本，不带给管家的执行指令。
-          texts: splitEchoText(formatBatchEcho({
-            header: this.deps.banner({ batchId, count: decisions.length, locale }),
-            entries,
-            locale,
-          })),
+          texts: echoTexts,
           images: attachments,
+          ...(echoCard ? { card: echoCard } : {}),
         },
         attachments,
         ...(ownerOpenId ? { ownerOpenId } : {}),
@@ -1398,8 +1638,11 @@ export function boardErrorStatus(error: unknown): { status: number; error: strin
       : error.code === 'staging_full' ? 507
       : error.code === 'item_not_found' || error.code === 'batch_not_found' ? 404
         : error.code === 'storage_unavailable' ? 503
-          : error.code === 'draft_changed' || error.code === 'draft_missing' || error.code === 'key_conflict'
-            || error.code === 'item_ended' ? 409
+          : error.code === 'draft_changed' || error.code === 'draft_missing' || error.code === 'draft_outdated' || error.code === 'key_conflict'
+            || error.code === 'choice_not_deciding'
+            || error.code === 'item_ended' || error.code === 'item_changed' || error.code === 'item_not_deciding'
+            || error.code === 'item_not_awaiting' || error.code === 'ask_changed'
+            || error.code === 'request_id_reused' ? 409
             : 400;
     return { status, error: error.code, message: error.message };
   }

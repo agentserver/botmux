@@ -323,6 +323,12 @@ export class ZellijBackend implements SessionBackend {
     return this.resolvedCliPid;
   }
 
+  getStablePanePid(): number | null {
+    // resolvedCliPid is private launch state; worker rewrites only the parallel
+    // public cliPid field used for transcript/ownership discovery.
+    return this.getChildPid();
+  }
+
   /** Detach only — kills the pty client, leaves the zellij session running. */
   kill(): void {
     this.intentionalExit = true;
@@ -427,6 +433,7 @@ export function tmuxKeyToBytes(key: string): string {
     End: '\x1b[F',
     PageUp: '\x1b[5~',
     PageDown: '\x1b[6~',
+    'M-Up': '\x1b[1;3A',
     'M-Enter': '\x1b\r',
   };
   if (key in named) return named[key]!;

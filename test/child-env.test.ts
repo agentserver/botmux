@@ -69,6 +69,9 @@ describe('redactChildEnv()', () => {
       LARK_APP_ID: 'cli_bot',
       LARK_APP_SECRET: 'secret',
       ONCALL_SERVICE_SECRET: 'oncall-secret',
+      ONCALL_IDENTITY_APP_ID: 'cli_directory',
+      ONCALL_IDENTITY_APP_SECRET: 'directory-secret',
+      ONCALL_IDENTITY_BRAND: 'feishu',
       NODE_CHANNEL_FD: '3',
       NODE_CHANNEL_SERIALIZATION_MODE: 'json',
       CLAUDECODE: '1',
@@ -83,6 +86,9 @@ describe('redactChildEnv()', () => {
     expect('LARK_APP_ID' in out).toBe(false);
     expect('LARK_APP_SECRET' in out).toBe(false);
     expect('ONCALL_SERVICE_SECRET' in out).toBe(false);
+    expect(out).not.toHaveProperty('ONCALL_IDENTITY_APP_ID');
+    expect(out).not.toHaveProperty('ONCALL_IDENTITY_APP_SECRET');
+    expect(out).not.toHaveProperty('ONCALL_IDENTITY_BRAND');
     expect('NODE_CHANNEL_FD' in out).toBe(false);
     expect('NODE_CHANNEL_SERIALIZATION_MODE' in out).toBe(false);
     expect(REDACTED_CHILD_ENV_KEYS).toContain('ONCALL_SERVICE_SECRET');
@@ -583,6 +589,8 @@ describe('scrubSessionTurnMarkerEnv()', () => {
       'BOTMUX_SEND_RELAY',
       // per-session shadowed user statusLine command (worker-computed from cwd)
       'BOTMUX_STATUSLINE_CHAIN',
+      // per-CLI-spawn statusline generation token
+      'BOTMUX_STATUSLINE_GEN',
     ]) {
       expect(SESSION_TURN_MARKER_ENV_KEYS, key).toContain(key);
     }
@@ -633,6 +641,9 @@ describe('scrubSessionTurnMarkerEnv()', () => {
       BOTMUX_SEND_RELAY: '/tmp/relay',
       BOTMUX_MCP_GATEWAY_SOCKET: '/tmp/mcp.sock',
       BOTMUX_DAEMON_IPC_PORT: '7951',
+      // A daemon restarted from a CLI shell must not pass the old Bot's
+      // one-shot default to a different Pi session with no saved level.
+      BOTMUX_PI_RESUME_FALLBACK_THINKING: 'xhigh',
       BOTMUX_OWNER_OPEN_ID: 'ou_x',
       IS_SANDBOX: '1',
       CLAUDE_CONFIG_DIR: '/leak/claude',
@@ -786,6 +797,8 @@ describe('process-boundary env scrub call sites', () => {
       'index-daemon.ts': ['stripDashboardH5Env', 'stripCompanionStartupEnv', 'scrubSessionTurnMarkerEnv',
         'scrubSessionCliHomeEnv', 'scrubClaudeSessionMarkerEnv', 'scrubWorkflowWorkerEnv'],
       'index-dashboard.ts': ['scrubSessionTurnMarkerEnv'],
+      'index-topic-indexer.ts': ['stripDashboardH5Env', 'scrubSessionTurnMarkerEnv', 'scrubSessionCliHomeEnv',
+        'scrubClaudeSessionMarkerEnv', 'scrubWorkflowWorkerEnv'],
       'dashboard.ts': ['scrubWorkflowWorkerEnv'],
       'worker.ts': ['scrubSessionCliHomeEnv', 'scrubClaudeSessionMarkerEnv'],
       'index-plugin-supervisor.ts': ['scrubExternalMemberEnv'],
@@ -846,6 +859,13 @@ describe('BOTMUX_INJECTED_ENV_KEYS carries the read-isolation markers', () => {
     // command; without transport it would silently drop the user's own statusLine.
     expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_STATUSLINE_CHAIN');
     expect(SESSION_TURN_MARKER_ENV_KEYS).toContain('BOTMUX_STATUSLINE_CHAIN');
+    expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_STATUSLINE_GEN');
+    expect(SESSION_TURN_MARKER_ENV_KEYS).toContain('BOTMUX_STATUSLINE_GEN');
+    // Per-launch runtime binding: the session-scoped hooks send it back as the
+    // proof of which runtime is signalling. Off the allowlist it never reaches
+    // a tmux pane, so the daemon saw every signal as unbound and refused the
+    // ones raised while a restart was still in flight (2026-11-23).
+    expect(BOTMUX_INJECTED_ENV_KEYS).toContain('BOTMUX_RUNTIME_BINDING_ID');
   });
 
   it('keeps SSL_CERT_FILE OUT of the injected list and in its own CA-bundle list', () => {

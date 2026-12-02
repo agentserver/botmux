@@ -19,6 +19,9 @@ export interface LocalAddressContext {
   /** Check card link fields and leave prose as written. The transport sees
    * host-written bodies too; prose is rewritten where model output enters. */
   linkFieldsOnly?: boolean;
+  /** The bot has not opted into the policy (BotConfig.hideLocalAddresses):
+   * every entry returns its input unchanged and nothing is refused. */
+  disabled?: boolean;
 }
 
 interface Context {
@@ -26,6 +29,7 @@ interface Context {
   hosts: Set<string>;
   hostPaths: RegExp;
   hostNames: RegExp;
+  bracketedHostNames: RegExp;
   internalFile: string;
   unavailableLink: string;
   hostIssuedLink?: (url: string) => boolean;
@@ -48,7 +52,10 @@ const ROOT_PATH = /^(?:\/(?:home|Users|root|tmp|private|var|run|mnt|media|Volume
 // /dev streams and the kernel's /proc and /sys views name no user file, so shell
 // text like `2>/dev/null` stays readable. A process's cwd and root under /proc
 // lead back into the filesystem and stay covered.
-const ADDRESS_TOKEN = /(?:\b(?:file|vscode(?:-insiders)?|vscode-remote|cursor|idea|jetbrains|subl|atom|skill):[^\s<>"'\x60，。、；！？]*|(?<![\w/])(?!\/dev\/(?:null|stdin|stdout|stderr|fd\/\d+)(?![\w.\/-])|\/(?:proc|sys)(?:\/|$)(?!(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root)(?:\/|$)))(?:\/(?:home|Users|root|tmp|private|var|run|mnt|media|Volumes|opt|srv|etc|usr|bin|sbin|dev|proc|sys|data\d*|workspace|workspaces)(?=\/|$)|~(?=\/|$)|\$(?:HOME|\{HOME\})(?=\/|$)|%USERPROFILE%(?=[\\/]|$)|[a-z]:[\\/]|\\\\)[^\s<>"'\x60，。、；！？()[\]]*)/giu;
+// Scheme-like prose needs a path marker so OAuth scopes and code keys stay
+// readable. File URLs accept Windows drives, explicit relative paths and
+// percent-encoded path separators as well as literal slashes and backslashes.
+const ADDRESS_TOKEN = /(?:\b(?:file:(?:(?:[a-z][:|])?[\\/]|\.{1,2}[\\/]|%(?:2f|5c))|(?:vscode(?:-insiders)?|vscode-remote|cursor|idea|jetbrains|subl|atom|skill):\/)[^\s<>"'\x60，。、；！？]*|(?<![\w/])(?!\/dev\/(?:null|stdin|stdout|stderr|fd\/\d+)(?![\w.\/-])|\/(?:proc|sys)(?:\/|$)(?!(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root)(?:\/|$)))(?:\/(?:home|Users|root|tmp|private|var|run|mnt|media|Volumes|opt|srv|etc|usr|bin|sbin|dev|proc|sys|data\d*|workspace|workspaces)(?=\/|$)|~(?=\/|$)|\$(?:HOME|\{HOME\})(?=\/|$)|%USERPROFILE%(?=[\\/]|$)|[a-z]:[\\/]|\\\\)[^\s<>"'\x60，。、；！？()[\]]*)/giu;
 const LINK_KEYS = new Set(['href', 'url', 'pc_url', 'android_url', 'ios_url', 'default_url']);
 const STRUCTURAL_KEYS = new Set([
   'tag', 'element_id', 'name', 'data_type', 'img_key', 'image_key', 'file_key',
@@ -81,19 +88,33 @@ function contextFor(input: LocalAddressContext): Context {
   }
   const roots = (input.workspaceRoots ?? [process.cwd()]).map(root => root.replace(/\\/g, '/').replace(/\/+$/, ''));
   const hostPaths = [...roots, homedir()].filter(root => root && root !== '/').map(escaped);
+  const bracketedHosts: string[] = [];
   const hostNames = ['0.0.0.0', '::', '::1', ...hosts].filter(host => isIP(host))
-    .map(host => host.includes(':') ? '(?:\\[' + escaped(host) + '\\]|' + escaped(host) + ')' : escaped(host));
+    .map(host => {
+      if (host.includes(':')) bracketedHosts.push(escaped(host));
+      // Bare :: is also a code operator. A bare ::1 can name loopback, but
+      // starting in the middle of a colon run would turn field:::1 into an address.
+      if (host === '::') return '(?:\\[::\\]|(?<=\\[)::(?=\\s|$))';
+      if (host === '::1') return '(?:\\[::1\\]|(?<!:)::1)';
+      return host.includes(':') ? '(?:\\[' + escaped(host) + '\\]|' + escaped(host) + ')' : escaped(host);
+    });
   const mappedLoopback = '::ffff:(?:127(?:\\.\\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})';
+  bracketedHosts.push(mappedLoopback);
   hostNames.push('(?:\\[' + mappedLoopback + '\\]|' + mappedLoopback + ')');
   // Machine names are often ordinary words (ubuntu, master, devbox). In prose
   // one only names this host when it carries a port; URLs are judged by authority.
   const machineNames = [...hosts].filter(host => host && !isIP(host)).map(escaped);
   const machineAddress = machineNames.length ? '|(?:' + machineNames.join('|') + '):\\d+' : '';
+  const hostPath = '(?:/[^\\s<>"\\x27\\x60，。、；！？()[\\]]*)?';
   return {
     roots,
     hosts,
     hostPaths: new RegExp('(?<![\\w/])(?:' + hostPaths.join('|') + ')(?=/|$)[^\\s<>"\\x27\\x60，。、；！？()[\\]]*', 'gu'),
-    hostNames: new RegExp('(?<![\\w.-])(?:(?:localhost|127(?:\\.\\d{1,3}){3}|' + hostNames.join('|') + ')(?::\\d+)?' + machineAddress + ')(?![\\w.:-])(?:/[^\\s<>"\\x27\\x60，。、；！？()[\\]]*)?', 'giu'),
+    hostNames: new RegExp('(?<![\\w.-])(?:(?:localhost|127(?:\\.\\d{1,3}){3}|' + hostNames.join('|') + ')(?::\\d+)?' + machineAddress + ')(?![\\w.:-])' + hostPath, 'giu'),
+    // Brackets already delimit an IPv6 host, so a preceding word or a following
+    // colon cannot make it a domain suffix. Consume a numeric port and legal
+    // horizontal whitespace when present; otherwise still mask the bracketed IP.
+    bracketedHostNames: new RegExp('\\[[ \\t]*(?:' + bracketedHosts.join('|') + ')[ \\t]*\\](?::[ \\t]*\\d+(?![\\w.:-]))?' + hostPath, 'giu'),
     internalFile: input.internalFileLabel ?? '【内部文件】',
     unavailableLink: input.unavailableLinkLabel ?? '（未提供可访问链接）',
     hostIssuedLink: input.hostIssuedLink,
@@ -163,6 +184,10 @@ function localDestination(value: string, ctx: Context): boolean {
 }
 
 function localLinkLabel(label: string, target: string, ctx: Context): string {
+  // Link rewriting strips brackets; never turn a local IPv6 label back into
+  // bare prose that the narrowed colon-run matcher deliberately leaves alone.
+  const ipLabel = label.trim();
+  if (isIP(ipLabel) === 6 && localServiceUrl(`http://[${ipLabel}]`, ctx)) label = ctx.internalFile;
   if (/(?:^|[\\/])SKILL\.md(?:[?#:]|$)/i.test(decoded(target))) return label;
   const relative = inWorkspace(target, ctx);
   if (relative) return label === relative ? relative : label + ' (' + relative + ')';
@@ -222,6 +247,19 @@ function scrubLinks(input: string, ctx: Context): string {
       }
       const normalized = md.utils.normalizeReference(reference);
       if (localDefinitions.has(normalized)) {
+        // A line like "[::]:8080/health" is also a Markdown reference definition.
+        // Match the whole endpoint before link rewriting strips its brackets.
+        if (input[labelEnd + 1] === ':' && isIP(label) === 6) {
+          const hostAt = new RegExp(ctx.bracketedHostNames, 'iyu');
+          hostAt.lastIndex = start;
+          if (hostAt.test(input) && hostAt.lastIndex > labelEnd + 1) {
+            replacements.push({ start, end: hostAt.lastIndex, text: ctx.internalFile });
+            start = hostAt.lastIndex - 1;
+            continue;
+          }
+          // A bracket-only match is not a numeric endpoint. Fall through to
+          // the normal local-reference label instead of manufacturing a new definition.
+        }
         target = env.references![normalized]!.href;
         end = pos;
       }
@@ -258,16 +296,22 @@ function scrubText(input: string, ctx: Context): string {
   const scrubSegment = (segment: string): string => segment
     .replace(ADDRESS_TOKEN, scrubAddress)
     .replace(ctx.hostPaths, scrubAddress)
+    .replace(ctx.bracketedHostNames, ctx.internalFile)
     .replace(ctx.hostNames, ctx.internalFile);
   // URL spans are protected as whole strings: /home in a business URL is not
   // a host filesystem path. Only the URL's authority determines locality.
   let out = '';
   let cursor = 0;
   const spans = extractHttpUrlSpans(linked);
+  const httpStarts = new Set(spans.map(span => span.start));
   // The link ledger excludes credentials. Locality checks must still inspect
   // such URLs, and protocol-relative web links must be protected too.
-  for (const match of linked.matchAll(/[a-z][a-z0-9+.-]*:[^\s<>"'\x60，。、；！？]+|(?<![:/])\/\/(?=[a-z0-9[])[^\s<>"'\x60，。、；！？]+/giu)) {
-    if (spans.some(span => span.start === match.index)) continue;
+  // A large Markdown attachment can contain long unbroken words. Consume a
+  // whole candidate even without a colon instead of rescanning its suffixes.
+  const urlCandidates = linked.includes(':') || linked.includes('//') ? linked : '';
+  for (const match of urlCandidates.matchAll(/[a-z][a-z0-9+.-]*(?::[^\s<>"'\x60，。、；！？]+)?|(?<![:/])\/\/(?=[a-z0-9[])[^\s<>"'\x60，。、；！？]+/giu)) {
+    if (!match[0].includes(':') && !match[0].startsWith('//')) continue;
+    if (httpStarts.has(match.index)) continue;
     const value = match[0].replace(/[)\].,;]+$/, '');
     try {
       const url = new URL(value.startsWith('//') ? 'https:' + value : value);
@@ -289,6 +333,7 @@ function scrubText(input: string, ctx: Context): string {
 }
 
 export function sanitizeLocalAddressText(text: string, context: LocalAddressContext = {}): string {
+  if (context.disabled) return text;
   return scrubText(text, contextFor(context));
 }
 
@@ -336,6 +381,7 @@ function scrubNode(node: unknown, key: string | undefined, ctx: Context): unknow
 }
 
 export function sanitizeLocalAddressNode<T>(node: T, context: LocalAddressContext = {}): T {
+  if (context.disabled) return node;
   return scrubNode(node, undefined, contextFor(context)) as T;
 }
 

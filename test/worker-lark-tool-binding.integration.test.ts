@@ -10,6 +10,8 @@ import { larkToolPrompt } from '../src/core/lark-tool-binding.js';
 const headlessId = 'hl_11111111-1111-4111-8111-111111111111';
 const headlessChat = `headless_${headlessId}`;
 
+// The parent polls for the result path. Each fixture renames the completed JSON
+// into place so the parent cannot observe an empty or partially written file.
 it('a real direct Trae worker pins managed tool PATH after the CLI launcher resets its environment', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'worker-trae-tool-path-')));
   const dataDir = join(root, 'data'); mkdirSync(dataDir);
@@ -22,12 +24,18 @@ it('a real direct Trae worker pins managed tool PATH after the CLI launcher rese
   const fixture = [
     '#!' + node,
     'const fs = require("node:fs"), {spawnSync} = require("node:child_process");',
+    // The managed TRAE handoff materialises a snapshot copy of this launcher
+    // and probes its hook-trust support with `--version` before the real
+    // spawn. Answer that probe like a CLI; only the actual launch writes the
+    // tool-result fixture the test asserts on.
+    'if (process.argv.includes("--version") || process.argv.includes("-V")) { process.stdout.write("traex 0.212.1\\n"); process.exit(0); }',
     'const explicit = {}; const prefix = "shell_environment_policy.set.";',
     'for (const a of process.argv.slice(2)) { if (a.startsWith(prefix)) {const i = a.indexOf("="); explicit[a.slice(prefix.length,i)] = JSON.parse(a.slice(i+1));}}',
     // Native tool runners may rebuild inherited PATH; explicit policy survives.
     'const env = {...process.env, PATH:"/usr/bin:/bin", ...explicit};',
     'const result = spawnSync("lark-cli", ["--version"], {env,encoding:"utf8"});',
-    'fs.writeFileSync(' + JSON.stringify(output) + ',JSON.stringify({status:result.status,out:result.stdout,err:result.stderr,path:env.PATH}));',
+    `fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({status:result.status,out:result.stdout,err:result.stderr,path:env.PATH}));`,
+    `fs.renameSync(${JSON.stringify(output + '.tmp')}, ${JSON.stringify(output)});`,
     'process.stdout.write("Ready\\n");setInterval(()=>{},1000);',
   ].join('\n');
   writeFileSync(fakeCli, fixture, { mode: 0o755 });
@@ -82,7 +90,8 @@ it.each([
 const fs = require('node:fs');
 const {spawnSync} = require('node:child_process');
 const result = spawnSync('lark-cli', ['--version'], {encoding:'utf8'});
-fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({status:result.status,out:result.stdout,err:result.stderr,path:process.env.PATH,hasAppSecret:!!process.env.BOTMUX_LARK_APP_SECRET,hasUserToken:!!process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN}));
+fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({status:result.status,out:result.stdout,err:result.stderr,path:process.env.PATH,hasAppSecret:!!process.env.BOTMUX_LARK_APP_SECRET,hasUserToken:!!process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN}));
+fs.renameSync(${JSON.stringify(output + '.tmp')}, ${JSON.stringify(output)});
 process.stdout.write('Ready\\n');
 setInterval(()=>{},1000);
 `, { mode: 0o755 });
@@ -130,7 +139,8 @@ it.each([false, true])('aligns a real worker system prompt with the managed bot-
   writeFileSync(join(botBin, 'lark-cli'), '#!/usr/bin/env node\n' + fakeLarkHelpScript(), { mode: 0o755 });
   writeFileSync(fakeCli, `#!/usr/bin/env node
 const fs = require('node:fs');
-fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({prompt:process.env.BOTMUX_APPEND_SYSTEM_PROMPT}));
+fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({prompt:process.env.BOTMUX_APPEND_SYSTEM_PROMPT}));
+fs.renameSync(${JSON.stringify(output + '.tmp')}, ${JSON.stringify(output)});
 process.stdout.write('Ready\\n');
 setInterval(()=>{},1000);
 `, { mode: 0o755 });
@@ -146,7 +156,7 @@ setInterval(()=>{},1000);
       headless: headless ? { id: headlessId, source: 'cli' } : undefined,
       workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'pty', prompt: '',
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', locale: 'zh', larkToolBinding: true,
-      triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'], fallback: 'bot-identity' },
+      triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] },
       env: { PATH: `${botBin}:${process.env.PATH}` } });
     const deadline = Date.now() + WORKER_RESULT_WAIT_MS;
     while (!existsSync(output) && child.exitCode === null && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
@@ -193,12 +203,13 @@ it.skipIf(!canSandbox).each([
   writeFileSync(fakeCli, `#!${node}
 const fs = require('node:fs'), {spawnSync} = require('node:child_process');
 const run = (bin, args) => { const r = spawnSync(bin, args, {encoding:'utf8'}); return {status:r.status,out:r.stdout,err:r.stderr}; };
-fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify({
+fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({
   direct: run('lark-cli', ['--version']),
   sh: run('/bin/sh', ['-c', 'lark-cli --version']),
   bash: run('/bin/bash', ['-c', 'lark-cli --version']),
   path: process.env.PATH, binding: process.env.BOTMUX_LARK_TOOL_BINDING,
 }));
+fs.renameSync(${JSON.stringify(output + '.tmp')}, ${JSON.stringify(output)});
 process.stdout.write('Ready\\n'); setInterval(()=>{},1000);
 `, { mode: 0o755 });
   const env = { ...process.env, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'),

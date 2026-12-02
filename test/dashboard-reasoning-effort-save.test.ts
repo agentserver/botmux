@@ -48,7 +48,7 @@ async function renderStored(): Promise<void> {
       bot: { ...bot, agentSelectionKey: bot.cliId } as BotDefaultsRow,
       sessionFallback: bot.cliId!,
       cliState: {
-        options: [{ id: bot.cliId!, label: bot.cliId!, modelChoices: [flash, 'minimax/MiniMax-M3'] }],
+        options: [{ id: bot.cliId!, label: bot.cliId!, modelChoices: [bot.model!, flash, 'minimax/MiniMax-M3'] }],
         ttadkModelDefault: '',
         ttadkModelSuggestions: [],
       },
@@ -112,6 +112,7 @@ describe('Dashboard reasoning effort save and reload', () => {
     ['minimax', `${flash}#thinking`],
     ['zcode', 'grok-4.6'],
     ['remote-runner', 'gpt-6-astra'],
+    ['doubao', 'GPT-6.1 Sol'],
   ])('preserves an untouched %s effort through the real save handler (%s)', async (cliId, model) => {
     await setup(cliId, model, 'high');
     await save();
@@ -138,6 +139,24 @@ describe('Dashboard reasoning effort save and reload', () => {
     expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
   });
 
+  it('saves Doubao max to disk, reloads it and preserves it on an unchanged save', async () => {
+    await setup('doubao', 'GPT-6.1 Sol');
+    expect(effortPicker().props.options.map((option: { value: string }) => option.value))
+      .toEqual(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+    act(() => effortPicker().props.onChange('max'));
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'doubao', model: 'GPT-6.1 Sol', reasoningEffort: 'max' });
+    expect(loadBotConfigs()[0]).toMatchObject({ model: 'GPT-6.1 Sol', reasoningEffort: 'max' });
+    await renderStored();
+    expect(effortPicker().props.value).toBe('max');
+    await save();
+    expect(stored().reasoningEffort).toBe('max');
+    act(() => effortPicker().props.onChange(''));
+    await save();
+    expect(stored()).not.toHaveProperty('reasoningEffort');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+  });
+
   it.each(['', 'minimax/MiniMax-M3', 'minimax/MiniMax-M3.1-Flash-Preview', 'other/MiniMax-M3.1-Flash'])(
     'does not advertise MiniMax effort for an unverified model: %s', async model => {
       await setup('minimax', model);
@@ -154,6 +173,45 @@ describe('Dashboard reasoning effort save and reload', () => {
     expect(effortPicker().props.options.map((option: { value: string }) => option.value)).toEqual(['']);
     await save();
     expect(stored()).toMatchObject({ model: 'minimax/MiniMax-M3' });
+    expect(stored()).not.toHaveProperty('reasoningEffort');
+  });
+});
+
+describe('Dashboard reasoning effort for Pi', () => {
+  it('offers the five Pi levels and saves one even without an explicit model', async () => {
+    // Pi 未显式配置模型（跟 CLI 默认）也必须能选思考档位：档位经 `--thinking`
+    // 独立于 `--model` 生效。
+    await setup('pi', '');
+    const picker = effortPicker();
+    expect(picker.props.value).toBe('');
+    expect(picker.props.options.map((option: { value: string }) => option.value))
+      .toEqual(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+    act(() => picker.props.onChange('xhigh'));
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'pi', reasoningEffort: 'xhigh' });
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBe('xhigh');
+    await renderStored();
+    expect(effortPicker().props.value).toBe('xhigh');
+  });
+
+  it('persists an explicit clear back to the Pi native default', async () => {
+    await setup('pi', '', 'high');
+    await renderStored();
+    expect(effortPicker().props.value).toBe('high');
+    act(() => effortPicker().props.onChange(''));
+    await save();
+    expect(stored()).not.toHaveProperty('reasoningEffort');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+    await renderStored();
+    expect(effortPicker().props.value).toBe('');
+  });
+
+  it('drops a hand-edited ultra at config load and keeps it out of a re-save', async () => {
+    // `ultra` 不在 Pi 与 BotMux 的档位交集里：配置加载必须丢弃，不得进 Pi 启动。
+    await setup('pi', 'grok-4.6', 'ultra');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+    expect(effortPicker().props.value).toBe('');
+    await save();
     expect(stored()).not.toHaveProperty('reasoningEffort');
   });
 });

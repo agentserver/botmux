@@ -280,12 +280,25 @@ export async function handleDecisionBoardApi(
     await post(`${PREFIX}/items/${mm[1]}/seen`, {});
     return true;
   }
+  mm = /^\/items\/(\d{1,9})\/close-in-chat$/.exec(rest);
+  if (method === 'POST' && mm) {
+    const body = await readBody(JSON_BODY_MAX_BYTES);
+    if (!body || body.confirmed !== true || !Number.isSafeInteger(body.baseRev)) {
+      json(res, 400, { ok: false, error: 'bad_request' }); return true;
+    }
+    await post(`${PREFIX}/items/${mm[1]}/close-in-chat`, {
+      confirmed: true, baseRev: body.baseRev, submitter: decisionBoardSubmitter(deps.identity),
+    });
+    return true;
+  }
   mm = /^\/items\/(\d{1,9})\/draft$/.exec(rest);
   if (method === 'PUT' && mm) {
     const body = await readBody(JSON_BODY_MAX_BYTES);
     if (!body) { json(res, 400, { ok: false, error: 'bad_json' }); return true; }
     await post(`${PREFIX}/items/${mm[1]}/draft`, {
       author: DRAFT_AUTHOR, choice: body.choice, text: body.text, fileIds: body.fileIds, baseRev: body.baseRev,
+      ...(typeof body.askKey === 'string' ? { askKey: body.askKey } : {}),
+      ...(body.archive === true ? { archive: true } : {}),
     });
     return true;
   }

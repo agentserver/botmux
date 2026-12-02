@@ -1,12 +1,14 @@
 import { type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
+import { acquireTraexRuntimeOccupancy, type TraexRuntimeLease } from '../src/services/traex-runtime-gate.js';
+import { readTraexRuntimeOccupants } from '../src/services/traex-runtime-registry.js';
 
 const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
@@ -14,6 +16,7 @@ const cliPidDirs = new Set<string>();
 // A normal close also stops the OS session scope. Concurrent test invocations
 // must never share its identity.
 const runId = randomUUID();
+const runtimeLeases: TraexRuntimeLease[] = [];
 
 function writeFakeCli(file: string, script: string): string {
   const pidDir = `${file}.pids`;
@@ -88,6 +91,7 @@ async function stopChildren(): Promise<void> {
 
 afterEach(async () => {
   await stopChildren();
+  for (const lease of runtimeLeases.splice(0)) await lease.abandon();
   for (const dir of tempDirs) {
     // Re-walk the tree after a transient race. Retrying just the final rmdir
     // cannot remove directory entries created after the original readdir.
@@ -103,6 +107,158 @@ afterEach(async () => {
     }
   }
   tempDirs.clear();
+});
+
+describe.skipIf(process.platform === 'win32')('opaque TRAE launcher real worker startup', () => {
+  it.each(['override', 'path', 'reattach'] as const)(
+    'starts at the original script location despite unknown native occupancy (%s)',
+    async mode => {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-traex-launcher-'));
+      tempDirs.add(root);
+      const dataDir = join(root, 'session');
+      const bin = join(root, 'bin');
+      const traeHome = join(root, '.trae');
+      const snapshotsRoot = join(root, 'snapshots');
+      mkdirSync(dataDir);
+      mkdirSync(bin);
+      // A real, isolated registry blocker. A native new exec must not overlap
+      // it; an opaque launcher never had a valid native-content lease to take.
+      const old = await acquireTraexRuntimeOccupancy({
+        traeHome, releaseDir: bin, workerPid: process.pid, daemonPid: process.ppid,
+        existingRuntime: true,
+      });
+      expect(old.kind).toBe('granted');
+      if (old.kind !== 'granted') return;
+      runtimeLeases.push(old.lease);
+      const before = readTraexRuntimeOccupants(old.lease.domain);
+      expect(before).toHaveLength(1);
+
+      const entry = join(bin, 'traex');
+      const receipt = join(root, 'started.json');
+      writeFileSync(entry, '#!/bin/sh\nexec node "$(dirname "$0")/entry.cjs" "$@"\n', { mode: 0o755 });
+      writeFakeCli(join(bin, 'entry.cjs'), `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('traex 0.214.1'); process.exit(0); }
+require('node:fs').writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ pid: process.pid, directory: __dirname }));
+process.stdout.write('Ready\\n');
+setInterval(() => {}, 1000);
+`);
+      const sessionId = `launcher-${randomUUID()}`;
+      const cfg: Extract<DaemonToWorker, { type: 'init' }> = {
+        type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+        workingDir: dataDir, cliId: 'traex', prompt: '',
+        ...(mode !== 'path' ? { cliPathOverride: entry } : {}),
+        backendType: mode === 'reattach' ? 'tmux' : 'pty',
+        larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      };
+      const start = (resume = false) => {
+        const messages: WorkerToDaemon[] = [];
+        const logs: string[] = [];
+        const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+          cwd: resolve('.'),
+          env: {
+            ...process.env, HOME: root, TRAE_HOME: traeHome, SESSION_DATA_DIR: dataDir,
+            BOTMUX_SESSION_ID: sessionId, BOTMUX_TRAEX_SNAPSHOT_DIR: snapshotsRoot,
+            PATH: `${bin}:${process.env.PATH}`,
+          },
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        });
+        children.add(child);
+        child.on('message', raw => messages.push(raw as WorkerToDaemon));
+        child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+        child.stderr?.on('data', chunk => logs.push(chunk.toString()));
+        child.send({ ...cfg, resume });
+        return { child, messages, logs };
+      };
+      const first = start();
+      await waitFor(() => first.messages.some(m => m.type === 'ready') && existsSync(receipt), first.logs, 25_000);
+      const original = JSON.parse(readFileSync(receipt, 'utf8')) as { pid: number; directory: string };
+      expect(original.directory).toBe(realpathSync(bin));
+      expect(first.messages.some(m => m.type === 'traex_runtime_deferred')).toBe(false);
+      expect(existsSync(snapshotsRoot)).toBe(false);
+      expect(readTraexRuntimeOccupants(old.lease.domain)).toEqual(before);
+
+      if (mode === 'reattach') {
+        // Simulate losing only the worker, not its persistent CLI. The second
+        // worker must attach the same process without adding unknown occupancy.
+        const exited = new Promise<void>(done => first.child.once('exit', () => done()));
+        first.child.kill('SIGKILL');
+        await exited;
+        expect(processAlive(original.pid)).toBe(true);
+        const second = start(true);
+        await waitFor(() => second.messages.some(m => m.type === 'ready'), second.logs, 25_000);
+        expect(JSON.parse(readFileSync(receipt, 'utf8')).pid).toBe(original.pid);
+        expect(processAlive(original.pid)).toBe(true);
+        expect(second.messages.some(m => m.type === 'traex_runtime_deferred')).toBe(false);
+        expect(readTraexRuntimeOccupants(old.lease.domain)).toEqual(before);
+      }
+    },
+    60_000,
+  );
+
+  it('refuses a native replacement instead of execing it with the earlier script exemption', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-traex-launcher-reverse-'));
+    tempDirs.add(root);
+    const dataDir = join(root, 'session');
+    const bin = join(root, 'bin');
+    const traeHome = join(root, '.trae');
+    const snapshotsRoot = join(root, 'snapshots');
+    mkdirSync(dataDir);
+    mkdirSync(bin);
+    const old = await acquireTraexRuntimeOccupancy({
+      traeHome, releaseDir: bin, workerPid: process.pid, daemonPid: process.ppid,
+      existingRuntime: true,
+    });
+    expect(old.kind).toBe('granted');
+    if (old.kind !== 'granted') return;
+    runtimeLeases.push(old.lease);
+    const before = readTraexRuntimeOccupants(old.lease.domain);
+
+    const entry = join(bin, 'traex');
+    writeFileSync(entry, '#!/bin/sh\nexec node "$(dirname "$0")/entry.cjs" "$@"\n', { mode: 0o755 });
+    writeFakeCli(join(bin, 'entry.cjs'), `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('traex 0.214.1'); process.exit(0); }
+process.stdout.write('MUST_NOT_START\\n');
+setInterval(() => {}, 1000);
+`);
+    const sessionId = `launcher-reverse-${randomUUID()}`;
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env, HOME: root, TRAE_HOME: traeHome, SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: sessionId, BOTMUX_TRAEX_SNAPSHOT_DIR: snapshotsRoot,
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.add(child);
+    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    let replaced = false;
+    const replaceAtOpaqueClassification = (chunk: unknown) => {
+      const text = String(chunk);
+      logs.push(text);
+      if (!replaced && text.includes('opaque wrapper/forge/script launch excluded')) {
+        replaced = true;
+        // Any native executable proves the point: the final launch fence must
+        // classify it as native, not inherit the earlier shebang verdict.
+        copyFileSync(process.execPath, entry);
+        chmodSync(entry, 0o755);
+      }
+    };
+    child.stdout?.on('data', replaceAtOpaqueClassification);
+    child.stderr?.on('data', replaceAtOpaqueClassification);
+    child.send({
+      type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+      workingDir: dataDir, cliId: 'traex', cliPathOverride: entry, backendType: 'pty',
+      prompt: '', larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+    } satisfies DaemonToWorker);
+    await waitFor(() => logs.join('').includes('launch-entry-changed'), logs, 25_000);
+    expect(replaced).toBe(true);
+    expect(messages.some(m => m.type === 'ready')).toBe(false);
+    expect(logs.join('')).not.toContain('MUST_NOT_START');
+    expect(readTraexRuntimeOccupants(old.lease.domain)).toEqual(before);
+    expect(existsSync(snapshotsRoot)).toBe(false);
+  }, 60_000);
 });
 
 describe('worker init fixture cleanup', () => {
@@ -149,6 +305,13 @@ setInterval(() => {
       writeFileSync(request, value);
       await waitFor(() => existsSync(receipt) && readFileSync(receipt, 'utf8') === value, logs);
     };
+    // Phase 1 is worker start-up, which stretches with runner load (bun first
+    // compiles src/worker.ts, then init spawns the PTY CLI): under bun-test's
+    // four-way fan-out a busy runner can spend the whole shared 8s window
+    // before the fake CLI even exists, failing with empty logs (#3371). Wait
+    // for its pid file under a load-tolerant budget first; only the file
+    // handshake then uses the fixed window, so slow start-up cannot eat it.
+    await waitFor(() => existsSync(pidDir) && readdirSync(pidDir).length > 0, logs, 25_000);
     await writeReceipt('started');
     const cliPid = Number(readdirSync(pidDir)[0]);
     expect(Number.isSafeInteger(cliPid) && cliPid > 1).toBe(true);
@@ -172,10 +335,34 @@ setInterval(() => {
       await waitFor(() => !processAlive(cliPid)
         && (child.exitCode !== null || child.signalCode !== null), logs);
     }
-  }, 20_000);
+    // The 25s start-up budget above is load-tolerant; give the whole case room.
+  }, 60_000);
 });
 
 describe('ordinary IM during real worker init', () => {
+  it('publishes the first contract receipt with its admission before backend startup', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-scoped-init-')); tempDirs.add(root);
+    const sessionId = `scoped-init-${randomUUID()}`; const dataDir = join(root, 'session'); mkdirSync(dataDir);
+    const messages: WorkerToDaemon[] = []; const logs: string[] = [];
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], { cwd: resolve('.'),
+      env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    children.add(child); child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    child.stderr?.on('data', chunk => logs.push(chunk.toString()));
+    const execution = { executionId: 'admitted-init', turnId: 'om_scoped_initial' };
+    const producer = { workerId: 'scoped-worker', generation: 1 };
+    child.send({ type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root', workingDir: dataDir,
+      cliId: 'pi', cliPathOverride: '/nonexistent-scoped-test-cli', backendType: 'pty', prompt: 'question',
+      larkAppId: 'cli_scoped_test', larkAppSecret: 'secret', turnId: execution.turnId,
+      sessionContract: { version: 2, session: { appId: 'cli_scoped_test', sessionId }, worker: producer, executions: [] },
+      sessionCommand: { version: 2, execution } } satisfies DaemonToWorker);
+    await waitFor(() => messages.some(message => message.type === 'turn_input_received'), logs);
+    const receipt = messages.find(message => message.type === 'turn_input_received')!;
+    expect(receipt).toMatchObject({ turnId: execution.turnId, sessionContract: {
+      producer, session: { appId: 'cli_scoped_test', sessionId }, scope: { execution } } });
+  }, 15_000);
+
   it('queues a concurrent follow-up instead of rejecting it before cliAdapter is ready', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-init-concurrency-'));
     tempDirs.add(root);
@@ -244,6 +431,111 @@ setInterval(() => {}, 1_000);
     expect(messages).not.toContainEqual(expect.objectContaining({
       type: 'turn_input_rejected',
       turnId: 'om_followup',
+    }));
+  }, 15_000);
+
+  it('cancels a queued turn during async init without executing it and still accepts later human input', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-cancel-init-'));
+    tempDirs.add(root);
+    const dataDir = join(root, 'session');
+    mkdirSync(dataDir, { recursive: true });
+    const inputLog = join(root, 'stdin.log');
+    const fakePi = join(root, 'fake-pi');
+    writeFakeCli(fakePi, `#!/usr/bin/env node
+const fs = require('node:fs');
+setTimeout(() => process.stdout.write('Ready\\n'), 1_500);
+process.stdin.on('data', chunk => fs.appendFileSync(${JSON.stringify(inputLog)}, chunk.toString()));
+setInterval(() => {}, 1_000);
+`);
+    chmodSync(fakePi, 0o755);
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const sessionId = `sid-worker-cancel-init-${runId}`;
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.add(child);
+    child.on('message', raw => {
+      messages.push(raw as WorkerToDaemon);
+      logs.push(`[ipc] ${JSON.stringify(raw)}\n`);
+    });
+    child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    child.stderr?.on('data', chunk => logs.push(chunk.toString()));
+    child.send({
+      type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'pty',
+      prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+    child.send({
+      type: 'message', content: 'CANCELLED_OPENING_MARKER', turnId: 'schedule:cancelled-opening',
+    } satisfies DaemonToWorker);
+    child.send({
+      type: 'cancel_queued_turn', requestId: 'cancel-opening', turnId: 'schedule:cancelled-opening',
+    } satisfies DaemonToWorker);
+
+    await waitFor(() => messages.some(message => message.type === 'queued_turn_cancel_result'
+      && message.turnId === 'schedule:cancelled-opening' && message.status === 'queued_removed'), logs);
+    await waitFor(() => messages.some(message => message.type === 'ready'), logs);
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      type: 'turn_input_committed', turnId: 'schedule:cancelled-opening',
+    }));
+    expect(existsSync(inputLog) && readFileSync(inputLog, 'utf8').includes('CANCELLED_OPENING_MARKER')).toBe(false);
+
+    child.send({ type: 'message', content: 'HUMAN_AFTER_CANCEL_MARKER', turnId: 'om_human_after_cancel' } satisfies DaemonToWorker);
+    await waitFor(() => existsSync(inputLog) && readFileSync(inputLog, 'utf8').includes('HUMAN_AFTER_CANCEL_MARKER'), logs);
+  }, 20_000);
+
+  it('keeps a durable primary inbox turn uncommitted after init materialization until submission proof', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-durable-init-'));
+    tempDirs.add(root);
+    const dataDir = join(root, 'session');
+    mkdirSync(dataDir, { recursive: true });
+    const fakePi = join(root, 'fake-pi');
+    writeFakeCli(fakePi, `#!/usr/bin/env node
+setTimeout(() => process.stdout.write('Ready\\n'), 500);
+setInterval(() => {}, 1_000);
+`);
+    chmodSync(fakePi, 0o755);
+
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const sessionId = `sid-worker-durable-init-${runId}`;
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.add(child);
+    child.on('message', raw => {
+      messages.push(raw as WorkerToDaemon);
+      logs.push(`[ipc] ${JSON.stringify(raw)}\n`);
+    });
+    child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    child.stderr?.on('data', chunk => logs.push(chunk.toString()));
+
+    child.send({
+      type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'pty',
+      prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
+    } satisfies DaemonToWorker);
+    child.send({
+      type: 'message', content: 'durable follow-up during init', turnId: 'om_durable_followup',
+      dispatchAttempt: 1, durablePrimaryInbox: true,
+    } satisfies DaemonToWorker);
+
+    // The ready IPC is emitted after the materialization ACK drain. A durable
+    // turn must still wait for the adapter's actual submitted=true result.
+    await waitFor(() => messages.some(message => message.type === 'ready'), logs);
+    expect(messages).not.toContainEqual(expect.objectContaining({
+      type: 'turn_input_committed', turnId: 'om_durable_followup',
     }));
   }, 15_000);
 
@@ -644,7 +936,10 @@ if (process.argv.includes('app-server')) {
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     children.add(child);
-    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    child.on('message', raw => {
+      messages.push(raw as WorkerToDaemon);
+      logs.push(`[ipc] ${JSON.stringify(raw)}\n`);
+    });
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
 
@@ -672,11 +967,26 @@ if (process.argv.includes('app-server')) {
       turnId: 'om_followup_order',
     } satisfies DaemonToWorker);
 
+    // The race window is init's resume-title baseline read: once spawnCli
+    // returns, init awaits Codex thread metadata with a fixed 7s timeout
+    // (src/worker.ts, captureCodexResumeTitleBaseline; BOTMUX_TIME_SCALE does
+    // not scale it), and the fake app-server above never answers, so all of it
+    // elapses. Budget the phases separately: under one shared 14s deadline, a
+    // busy CI runner that needed 5.4s just to spawn the CLI left the fixed 7s
+    // running past the deadline (#3353).
+    const titleBaselineReadMs = 7_000;
+    // 1. Start-up, which stretches with machine load: the CLI reaches its
+    //    prompt, normally inside the window while the follow-up is queued.
+    await waitFor(() => messages.some(message => message.type === 'prompt_ready'), logs, 25_000);
+    // 2. The window: `ready` is sent only once init has put the initial
+    //    prompt at the queue head.
+    await waitFor(() => messages.some(message => message.type === 'ready'), logs, titleBaselineReadMs + 8_000);
+    // 3. Both inputs reach the CLI.
     await waitFor(() => {
       if (!existsSync(inputLog)) return false;
       const input = readFileSync(inputLog, 'utf8');
       return input.includes('INITIAL_ORDER_MARKER') && input.includes('FOLLOWUP_ORDER_MARKER');
-    }, logs, 14_000);
+    }, logs, 15_000);
 
     const input = readFileSync(inputLog, 'utf8');
     expect(input.indexOf('INITIAL_ORDER_MARKER')).toBeLessThan(input.indexOf('FOLLOWUP_ORDER_MARKER'));
@@ -684,7 +994,7 @@ if (process.argv.includes('app-server')) {
       type: 'turn_input_rejected',
       turnId: 'om_followup_order',
     }));
-  }, 20_000);
+  }, 60_000);
 
   it('acknowledges an OpenCode argv activation token without a dispatch attempt', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-opencode-argv-activation-'));

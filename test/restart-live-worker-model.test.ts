@@ -54,7 +54,9 @@ import {
   requestSessionRestart,
   __testOnly_resetRestartCoordinator,
 } from '../src/core/worker-pool.js';
-import { resolveSessionLaunchModel } from '../src/core/session-model.js';
+import { resolveSessionLaunchModel, resolveSessionLaunchModelChoice } from '../src/core/session-model.js';
+import * as sessionModel from '../src/core/session-model.js';
+import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { recordCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 
@@ -190,6 +192,29 @@ describe('latestModelForRespawn (daemon-side model carrier)', () => {
   });
 });
 
+describe('TraeX empty-pool launch block is visible to every launch carrier', () => {
+  it('keeps an explicit blocked state and rejects all four launch resolution paths', () => {
+    const tombstone = { enabled: true as const, models: [], catalogUnavailable: true as const };
+    const bot = { cliId: 'traex' as const, model: 'auto', traexAutoModel: tombstone };
+    getBotMock.mockReturnValue({ config: bot });
+    const { ds } = makeDs({ cliId: 'traex', model: 'core', agentFrozen: true });
+    expect(resolveSessionLaunchModelChoice(ds, bot)).toMatchObject({
+      blocked: 'catalog_empty', traexAutoModel: tombstone,
+    });
+    expect(() => __testOnly_sessionAgentConfig(ds, bot)).toThrow('catalog_empty');
+    expect(() => latestModelForRespawn(ds)).toThrow('catalog_empty');
+    const scope = {
+      getBot: () => ({ config: bot }), resolveSessionLaunchModelChoice,
+      assertSessionLaunchModelChoiceAllowed: (sessionModel as any).assertSessionLaunchModelChoiceAllowed,
+      isSessionLaunchModelBlockedError: (sessionModel as any).isSessionLaunchModelBlockedError,
+      sessionCliId: () => 'traex', resolveCodexRpcInput: vi.fn(),
+      config: { codexRpcInputDefault: false },
+    };
+    expect(() => loadWorkerPoolFunction('latestTraexAutoModelForRespawn', scope)(ds)).toThrow('catalog_empty');
+    expect(() => loadWorkerPoolFunction('latestCodexRpcInputForRespawn', scope)(ds)).toThrow('catalog_empty');
+  });
+});
+
 // ─── 2. daemon behavioral：live-worker restart 消息带 model ──────────────────
 
 describe('requestSessionRestart live-worker branch carries model (behavioral)', () => {
@@ -300,6 +325,37 @@ describe('topic pin across launch channels', () => {
     expect(() => writeSessionModelPin(ds, { ...pin, model: 'gpt-5.2', effort: 'ultra' })).toThrow();
     requestSessionRestart(ds, observer()); updateSessionMock.mockClear();
     expect(() => writeSessionModelPin(ds, undefined)).toThrow(); expect(updateSessionMock).not.toHaveBeenCalled();
+  });
+  it.each([undefined, 'trigger-model'])('explicit pin clears only the capacity override and restores trigger %s', trigger => {
+    getBotMock.mockReturnValue({ config: { cliId: 'codex', model: 'default' } });
+    const { ds, send } = makeDs({}, { spawnModelOverride: 'gpt-6-astra',
+      codexCapacityOverride: { model: 'gpt-6-astra', previousSpawnModelOverride: trigger } });
+    writeSessionModelPin(ds, pin);
+    expect(ds.spawnModelOverride).toBe(trigger);
+    expect(ds.codexCapacityOverride).toBeUndefined();
+    requestSessionRestart(ds, observer());
+    expect(send.mock.calls[0][0].model).toBe(trigger ?? pin.model);
+  });
+  it('does not erase a newer trigger override using stale capacity ownership', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'codex' } });
+    const { ds } = makeDs({}, { spawnModelOverride: 'new-trigger',
+      codexCapacityOverride: { model: 'gpt-6-astra', previousSpawnModelOverride: 'old-trigger' } });
+    writeSessionModelPin(ds, pin);
+    expect(ds.spawnModelOverride).toBe('new-trigger');
+    expect(ds.codexCapacityOverride).toBeUndefined();
+  });
+  it('keeps capacity ownership on failed persistence and clears it on retry', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'codex' } });
+    const { ds } = makeDs({}, { spawnModelOverride: 'gpt-6-astra',
+      codexCapacityOverride: { model: 'gpt-6-astra' } });
+    updateSessionMock.mockImplementationOnce(() => { throw new Error('disk'); });
+    expect(() => writeSessionModelPin(ds, pin)).toThrow('disk');
+    expect(ds.session.modelPin).toBeUndefined();
+    expect(ds.spawnModelOverride).toBe('gpt-6-astra');
+    expect(ds.codexCapacityOverride).toEqual({ model: 'gpt-6-astra' });
+    writeSessionModelPin(ds, pin);
+    expect(latestModelForRespawn(ds)).toBe(pin.model);
+    expect(ds.codexCapacityOverride).toBeUndefined();
   });
   it('does not publish a successful mutation if persistence fails', () => {
     getBotMock.mockReturnValue({ config: { cliId: 'codex' } });

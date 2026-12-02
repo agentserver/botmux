@@ -1,8 +1,13 @@
+import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
+import { admitScheduledInput } from '../src/core/scheduled-input-admission.js';
+import { readScheduledTaskFromAuthority } from '../src/core/scheduled-turn-provenance.js';
+import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config } from '../src/config.js';
+import { logger } from '../src/utils/logger.js';
 import type { ScheduledTask } from '../src/types.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
@@ -11,6 +16,7 @@ import * as preconditionStore from '../src/services/schedule-precondition-store.
 import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
 import { executeScheduledTaskWithPrecondition } from '../src/services/schedule-precondition-gate.js';
 import { prepareScheduledRecoveryRun, recordScheduledSessionRun } from '../src/core/scheduled-send.js';
+import { appendScheduleRunLog } from '../src/services/schedule-run-log-store.js';
 import type { Session } from '../src/types.js';
 import { isManualScheduledTurn } from '../src/core/scheduled-turn-provenance.js';
 import {
@@ -57,10 +63,37 @@ function commit(id = 'a1b2c3d4') {
   });
 }
 
+describe('creation observer', () => {
+  afterEach(() => scheduler.setScheduleCreatedObserver(undefined));
+
+  it('hears addTask with the creating turn when the route holds it; delegated commits (another app\'s credential key) are not announced', () => {
+    const seen: Array<[string, string | undefined, string | undefined]> = [];
+    scheduler.setScheduleCreatedObserver((task, turn) => { seen.push([task.id, task.ownerOpenId, turn?.turnId]); });
+    scheduler.addTask({ id: 'direct01', name: 'a', schedule: 'every 30m', prompt: 'p', workingDir: '/repo', chatId: 'oc_chat',
+      larkAppId: APP, owner: { kind: 'human', openId: 'ou_owner' } }, { creatingTurn: { sessionId: 's1', turnId: 'om_t1' } });
+    scheduler.addTask({ id: 'direct02', name: 'b', schedule: 'every 30m', prompt: 'p', workingDir: '/repo', chatId: 'oc_chat',
+      larkAppId: APP, owner: { kind: 'human', openId: 'ou_owner' } });
+    commit('a1b2c3d4');
+    expect(seen).toEqual([['direct01', 'ou_owner', 'om_t1'], ['direct02', 'ou_owner', undefined]]);
+  });
+
+  it('returns the stored task and logs when the observer throws', () => {
+    const warn = vi.spyOn(logger, 'warn');
+    scheduler.setScheduleCreatedObserver(() => { throw new Error('Bot not registered: cli_unknown'); });
+    const task = scheduler.addTask({ id: 'direct03', name: 'c', schedule: 'every 30m', prompt: 'p', workingDir: '/repo',
+      chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'human', openId: 'ou_owner' } });
+    expect(task.id).toBe('direct03');
+    expect(scheduleStore.getTask('direct03', APP)).toBeDefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Bot not registered: cli_unknown'));
+    warn.mockRestore();
+  });
+});
+
 describe('scheduler host authority integration', () => {
   const params = {
     id: 'direct01', name: 'poll', schedule: 'every 30m', prompt: 'check',
     workingDir: '/repo', chatId: 'oc_chat', larkAppId: APP,
+    owner: { kind: 'ownerless' as const },
   };
 
   it('runs a paused task once, preserves pause, and revokes the exact permit on another pause', async () => {
@@ -146,7 +179,7 @@ describe('scheduler host authority integration', () => {
     prepareScheduledRecoveryRun(s, 'schedule:direct01:bbbbbbbb-1234-1234-1234-123456789abc', deps);
     expect(deps.persist).not.toHaveBeenCalled();
     prepareScheduledRecoveryRun(s, nextTurn, deps);
-    expect(s.scheduledRuns?.[nextTurn]).toEqual({ taskId: task.id, runId, turnId: nextTurn });
+    expect(s.scheduledRuns?.[nextTurn]).toEqual({ taskId: task.id, runId, turnId: nextTurn, recoveryOfTurnId: originalTurn });
     expect(isManualScheduledTurn(store.getRecord(APP, task.id)!.task, nextTurn)).toBe(true);
     expect(store.getRecord(APP, task.id)?.state).toBe('paused');
     scheduler.setEnabled(task.id, false);
@@ -452,7 +485,183 @@ describe('scheduler host authority integration', () => {
       .toThrow('schedule_authority_store_unavailable');
     expect(() => scheduler.addTask({
       name: 'new', schedule: 'every 30m', prompt: 'new', workingDir: '/repo',
-      chatId: 'oc_chat', larkAppId: APP,
+      chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'ownerless' },
     })).toThrow('schedule_authority_store_unavailable');
+  });
+});
+
+describe('pending schedule host input admission', () => {
+  const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+  function fixture(trigger: 'scheduler' | 'dashboard' = 'scheduler') {
+    const task = scheduler.addTask({ id: 'a1b2c3d4', name: 'check', schedule: 'every 30m', prompt: 'p', workingDir: '/repo',
+      chatId: 'oc_chat', larkAppId: APP, owner: { kind: 'ownerless' } });
+    const session = { sessionId: 's', chatId: task.chatId, larkAppId: APP, workerGeneration: 2,
+      scheduledRun: { taskId: task.id, runId: 'run-1', turnId, trigger } } as Session;
+    const record = store.getRecord(APP, task.id)!;
+    scheduler.updateRuntimeTaskState(task.id, { ...record.task, lastRunId: 'run-1' }, APP);
+    const admit = () => admitScheduledInput(session, APP, turnId, (app, id) => readScheduledTaskFromAuthority(store, app, id));
+    return { task, session, admit };
+  }
+
+  it('rejects done and manually paused inputs even when the agent-visible projection claims enabled', () => {
+    const { task, admit } = fixture(); expect(admit()).toBe('allow');
+    scheduler.setEnabled(task.id, false);
+    const projection = join(dataDir, '..', 'bots', APP, 'schedules.json');
+    mkdirSync(join(dataDir, '..', 'bots', APP), { recursive: true });
+    writeFileSync(projection, JSON.stringify({ [task.id]: { ...task, enabled: true } }));
+    expect(admit()).toBe('reject');
+  });
+
+  it('rejects superseded automatic inputs and preserves an admitted dashboard run behind a later tick', () => {
+    const { task, session, admit } = fixture();
+    const record = store.getRecord(APP, task.id)!;
+    scheduler.updateRuntimeTaskState(task.id, { ...record.task, lastRunId: 'newer-run' }, APP);
+    expect(admit()).toBe('reject');
+    session.scheduledRun!.trigger = 'dashboard'; expect(admit()).toBe('allow');
+  });
+
+  it('requires a paused manual permit bound to this exact run and turn, and rejects it after another manual pause', () => {
+    const { task, session, admit } = fixture('dashboard');
+    scheduler.setEnabled(task.id, false);
+    const record = store.getRecord(APP, task.id)!;
+    scheduler.updateRuntimeTaskState(task.id, { ...record.task, lastRunId: session.scheduledRun!.runId,
+      manualRunAuthorization: { runId: session.scheduledRun!.runId, turnIds: [turnId] } }, APP);
+    expect(admit()).toBe('allow');
+    scheduler.setEnabled(task.id, false); expect(admit()).toBe('reject');
+  });
+
+  it('permits exact auto-completed once and deadline closing runs, while done refuses pending input', () => {
+    const { task, admit } = fixture();
+    const record = store.getRecord(APP, task.id)!;
+    scheduler.updateRuntimeTaskState(task.id, { ...record.task, enabled: false, disabledReason: 'once_completed' }, APP);
+    expect(admit()).toBe('allow');
+    scheduler.updateRuntimeTaskState(task.id, { ...record.task, enabled: false, disabledReason: 'once_completed',
+      untilDone: { status: 'expired', attempts: 1, finalRunId: 'run-1' } }, APP);
+    expect(admit()).toBe('allow');
+    scheduler.updateRuntimeTaskState(task.id, { ...record.task, enabled: false, disabledReason: 'once_completed',
+      untilDone: { status: 'done', attempts: 1, finalRunId: 'run-1' } }, APP);
+    expect(admit()).toBe('reject');
+    scheduler.updateRuntimeTaskState(task.id, { ...record.task, enabled: true,
+      untilDone: { status: 'done', attempts: 1 } }, APP);
+    expect(admit()).toBe('reject');
+  });
+
+  it('authenticates the requesting worker generation and retains on unavailable host storage', () => {
+    const { session } = fixture(); const sent: any[] = [];
+    const worker = { send: (msg: any) => sent.push(msg) };
+    const ds: any = { session, larkAppId: APP, worker, workerGeneration: 2 };
+    const scope: any = { ds, worker, workerGeneration: 2, admitScheduledInput,
+      callbacks: { loadScheduledTaskForInput: (app: string, id: string) => readScheduledTaskFromAuthority(store, app, id) },
+      logger: { warn: vi.fn() }, t: 's' };
+    const receive = loadWorkerPoolMessageHandlers(['admit_scheduled_input'], scope);
+    scope.sessionController = { ingest: vi.fn(() => { throw new Error('unstarted execution must not require an origin'); }) };
+    scope.contractWorker = {};
+    scope.handleLegacyWorkerMessage = receive;
+    const receiveOuter = loadWorkerPoolClosure<any>('handleWorkerMessage', scope);
+    void receiveOuter({ type: 'admit_scheduled_input', turnId, requestId: 'before-runtime-start' });
+    expect(sent.pop()).toMatchObject({ requestId: 'before-runtime-start', decision: 'allow' });
+    expect(scope.sessionController.ingest).not.toHaveBeenCalled();
+    receive({ type: 'admit_scheduled_input', turnId, requestId: 'r1' });
+    expect(sent.pop()).toMatchObject({ requestId: 'r1', decision: 'allow' });
+    scope.workerGeneration = 1;
+    receive({ type: 'admit_scheduled_input', turnId, requestId: 'r2' });
+    expect(sent.pop()).toMatchObject({ requestId: 'r2', decision: 'retain' });
+    scope.workerGeneration = 2; scope.callbacks.loadScheduledTaskForInput = () => { throw new Error('store unavailable'); };
+    receive({ type: 'admit_scheduled_input', turnId, requestId: 'r3' });
+    expect(sent.pop()).toMatchObject({ requestId: 'r3', decision: 'retain' });
+    scope.callbacks.loadScheduledTaskForInput = () => undefined;
+    receive({ type: 'admit_scheduled_input', turnId, requestId: 'r4' });
+    expect(sent.pop()).toMatchObject({ requestId: 'r4', decision: 'reject' });
+  });
+
+  it('settles an outstanding run binding only for the authenticated worker rejection', async () => {
+    const { session } = fixture();
+    session.scheduledRunOutstanding = { [turnId]: true };
+    const ds: any = { session, larkAppId: APP, worker: { send: vi.fn() }, workerGeneration: 2 };
+    const scope: any = {
+      ds, worker: ds.worker, workerGeneration: 2, t: 's', tag: () => 's',
+      sessionStore: { updateSession: vi.fn() }, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      settleAcceptedInputTurn: vi.fn(), decideOrdinaryImRejectionAction: () => 'clear_without_retry',
+      discardTriggerStreamingCard: vi.fn(), takePurgeClickRollback: () => undefined,
+      rejectDocCommentTurnBeforeAdmission: vi.fn(), rejectOrdinaryImDelivery: vi.fn(async () => {}),
+    };
+    const receive = loadWorkerPoolMessageHandlers(['turn_input_rejected'], scope, true);
+    await receive({ type: 'turn_input_rejected', turnId, reason: 'execution_reconciliation_required', rejectedBeforeAdmission: true });
+    expect(session.scheduledRunOutstanding?.[turnId]).toBeUndefined();
+    expect(scope.sessionStore.updateSession).toHaveBeenCalledWith(session);
+
+    session.scheduledRunOutstanding = { [turnId]: true };
+    scope.sessionStore.updateSession.mockClear(); scope.workerGeneration = 1;
+    await receive({ type: 'turn_input_rejected', turnId, reason: 'execution_reconciliation_required', rejectedBeforeAdmission: true });
+    expect(session.scheduledRunOutstanding?.[turnId]).toBe(true);
+    expect(scope.sessionStore.updateSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps a queued dashboard run admissible after 100 newer run records', () => {
+    const { session, admit } = fixture('dashboard');
+    for (let n = 1; n <= 100; n++) {
+      const nextTurn = `schedule:a1b2c3d4:${n.toString(16).padStart(8, '0')}-1234-1234-1234-123456789abc`;
+      recordScheduledSessionRun(session, { taskId: 'a1b2c3d4', runId: `run-${n}`, turnId: nextTurn, trigger: 'scheduler' });
+    }
+    expect(admit()).toBe('allow');
+  });
+
+  it('delivers legacy trigger and recovery evidence to the worker from host records', () => {
+    const originalTurn = 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc';
+    appendScheduleRunLog({ id: 'run-1', taskId: 'a1b2c3d4', trigger: 'dashboard', outcome: 'model_dispatched',
+      precondition: 'passed', startedAt: '2026-11-26T00:00:00.000Z', finishedAt: '2026-11-26T00:00:01.000Z',
+      durationMs: 1000, additionalPrompt: false }, APP, dataDir);
+    const legacyRun = { taskId: 'a1b2c3d4', runId: 'run-1', turnId };
+    const session = {
+      scheduledRun: legacyRun, scheduledRuns: { [turnId]: legacyRun },
+      ordinaryTurnRecovery: { logicalTurnId: originalTurn, currentTurnId: turnId,
+        continuationsStarted: 1, status: 'running' },
+    } as Session;
+    const ds: any = { session, larkAppId: APP };
+    const runs = loadWorkerPoolFunction<(ds: any) => Session['scheduledRuns']>('scheduledRunsForWorker', { ds, config })(ds);
+    expect(runs?.[turnId]).toMatchObject({ trigger: 'dashboard', recoveryOfTurnId: originalTurn });
+  });
+
+  it('never admits a well-formed scheduled prefix without a daemon-owned exact run', () => {
+    const { session, admit } = fixture();
+    session.scheduledRun = undefined; expect(admit()).toBe('reject');
+  });
+
+  it.each(['scheduler', 'dashboard'] as const)('admits only a live exact recovery owner (%s)', trigger => {
+    const { task } = fixture(trigger);
+    const originalTurn = turnId;
+    const recoveryTurn = 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc';
+    const session = {
+      sessionId: 's', chatId: 'oc_chat', larkAppId: APP,
+      scheduledRuns: { [recoveryTurn]: { taskId: task.id, runId: 'run-1', turnId: recoveryTurn, trigger, recoveryOfTurnId: originalTurn } },
+      ordinaryTurnRecovery: { logicalTurnId: originalTurn, currentTurnId: recoveryTurn,
+        continuationsStarted: 1, status: 'running' },
+    } as Session;
+    const admit = () => admitScheduledInput(session, APP, recoveryTurn, () => task);
+    expect(admit()).toBe('allow');
+    for (const status of ['cancelled', 'completed', 'exhausted', 'attention_required'] as const) {
+      session.ordinaryTurnRecovery!.status = status;
+      expect(admit()).toBe('reject');
+    }
+    session.ordinaryTurnRecovery!.status = 'running';
+    session.ordinaryTurnRecovery!.currentTurnId = 'schedule:a1b2c3d4:bbbbbbbb-1234-1234-1234-123456789abc';
+    expect(admit()).toBe('reject');
+  });
+
+  it('uses host trigger evidence for legacy runs and rejects an unproven trigger instead of splitting queue policy', () => {
+    const { task, session } = fixture();
+    task.lastRunId = 'run-1';
+    delete session.scheduledRun!.trigger;
+    const admit = (trigger?: 'scheduler' | 'dashboard') => admitScheduledInput(session, APP, turnId,
+      () => task, trigger ? () => trigger : undefined);
+    expect(admit()).toBe('reject');
+    expect(admit('scheduler')).toBe('allow');
+    task.lastRunId = 'newer-run';
+    expect(admit('scheduler')).toBe('reject');
+    expect(admit('dashboard')).toBe('allow');
+    task.enabled = false;
+    task.manualRunAuthorization = { runId: 'run-1', turnIds: [turnId] };
+    task.lastRunId = 'run-1';
+    expect(admit()).toBe('allow');
   });
 });

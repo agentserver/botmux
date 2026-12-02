@@ -16,12 +16,14 @@ import {
   fetchDaemonIpc,
   loadDaemonIpcSecret,
 } from '../core/daemon-ipc-auth.js';
+import { loadBotConfigsCached } from '../bot-registry.js';
 import {
   listOnlineDaemons,
   type OnlineDaemonInfo,
 } from '../utils/daemon-discovery.js';
 import {
   OBSERVE_SCHEMA_VERSION,
+  isRecentlyActiveObserveSession,
   normalizeSessionRow,
   type ObserveDaemonEnvelope,
   type ObserveProbe,
@@ -39,6 +41,11 @@ export interface ObserveFetchQuery {
   /** Include the raw SessionRow beneath `session.raw` for diagnostics. Off by
    *  default because callers typically consume only the canonical fields. */
   includeRaw?: boolean;
+  /** Add the `task` block (shared task-status derivation) to every session. */
+  includeTask?: boolean;
+  /** List only: keep sessions that are not closed and either alive or had
+   *  activity within this many milliseconds before `observedAt`. */
+  activeWithinMs?: number;
 }
 
 type DaemonIpcFetch = (
@@ -54,6 +61,8 @@ export interface ObserveFetchDependencies {
   dataDir?: string;
   fetch?: DaemonIpcFetch;
   discover?: (dataDir?: string) => OnlineDaemonInfo[];
+  /** 本机 bots.json 是否配置了这个 Bot；读不到配置时返回 undefined（不下结论）。 */
+  hostedLocally?: (larkAppId: string) => boolean | undefined;
   timeoutMs?: number;
 }
 
@@ -65,6 +74,20 @@ interface DaemonProbeContext {
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+
+const NOT_HOSTED_HERE_ERROR = '这个 Bot 不在本机运行（多半在别的机器上），本机无法观察它的会话；不代表它离线。要判断它是否在工作，请看它在群里的回复。';
+
+function defaultHostedLocally(larkAppId: string): boolean | undefined {
+  try { return loadBotConfigsCached().some(bot => bot.larkAppId === larkAppId); } catch { return undefined; }
+}
+
+/** 指定 Bot 在本机没有在线 daemon 时的探针：本机根本没配置它就说「不在本机」，否则才是离线。 */
+export function missingDaemonProbe(larkAppId: string, dependencies: Pick<ObserveFetchDependencies, 'hostedLocally'> = {}): ObserveProbe {
+  const hosted = (dependencies.hostedLocally ?? defaultHostedLocally)(larkAppId);
+  return hosted === false
+    ? { status: 'not_hosted_here', source: 'daemon-ipc', larkAppId, error: NOT_HOSTED_HERE_ERROR }
+    : { status: 'daemon_offline', source: 'daemon-ipc', larkAppId };
+}
 
 function nowFn(dependencies: ObserveFetchDependencies): () => number {
   return dependencies.now ?? Date.now;
@@ -144,11 +167,7 @@ export async function fetchObserveSnapshotImplementation(
       observedAt,
       daemons: [{
         larkAppId: options.larkAppId,
-        probe: {
-          status: 'daemon_offline',
-          source: 'daemon-ipc',
-          larkAppId: options.larkAppId,
-        },
+        probe: missingDaemonProbe(options.larkAppId, dependencies),
         sessions: [],
       }],
     };
@@ -156,7 +175,15 @@ export async function fetchObserveSnapshotImplementation(
 
   const envelopes = await Promise.all(targets.map(async (daemon): Promise<ObserveDaemonEnvelope> => {
     const ctx: DaemonProbeContext = { daemon, fetch: fetchFn, secret, timeoutMs };
-    return await probeDaemonList(ctx, observedAt, options.includeRaw === true);
+    const envelope = await probeDaemonList(ctx, observedAt, {
+      includeRaw: options.includeRaw === true,
+      includeTask: options.includeTask === true,
+    });
+    if (options.activeWithinMs !== undefined) {
+      const cutoff = observedAt - options.activeWithinMs;
+      envelope.sessions = envelope.sessions.filter(s => isRecentlyActiveObserveSession(s, cutoff));
+    }
+    return envelope;
   }));
 
   return {
@@ -169,7 +196,7 @@ export async function fetchObserveSnapshotImplementation(
 async function probeDaemonList(
   ctx: DaemonProbeContext,
   observedAt: number,
-  includeRaw: boolean,
+  output: { includeRaw: boolean; includeTask: boolean },
 ): Promise<ObserveDaemonEnvelope> {
   const envelopeBase: ObserveDaemonEnvelope = {
     larkAppId: ctx.daemon.larkAppId,
@@ -197,7 +224,7 @@ async function probeDaemonList(
     envelopeBase.sessions = rows.map(row => normalizeSessionRow(row, {
       observedAt,
       probe: probeFrom('ok', ctx.daemon),
-      includeRaw,
+      ...output,
     }));
     return envelopeBase;
   } catch (err) {
@@ -231,7 +258,7 @@ export async function fetchObserveSessionImplementation(
   const timeoutMs = Number.isFinite(dependencies.timeoutMs) && (dependencies.timeoutMs ?? 0) > 0
     ? Number(dependencies.timeoutMs)
     : DEFAULT_TIMEOUT_MS;
-  const includeRaw = options.includeRaw === true;
+  const output = { includeRaw: options.includeRaw === true, includeTask: options.includeTask === true };
 
   const online = discover(dependencies.dataDir);
   const targets = options.larkAppId
@@ -239,11 +266,7 @@ export async function fetchObserveSessionImplementation(
     : online;
 
   if (options.larkAppId && targets.length === 0) {
-    return synthesizeMissingSession(sessionId, observedAt, {
-      status: 'daemon_offline',
-      source: 'daemon-ipc',
-      larkAppId: options.larkAppId,
-    });
+    return synthesizeMissingSession(sessionId, observedAt, missingDaemonProbe(options.larkAppId, dependencies));
   }
   if (targets.length === 0) {
     return synthesizeMissingSession(sessionId, observedAt, {
@@ -254,7 +277,7 @@ export async function fetchObserveSessionImplementation(
 
   const outcomes = await Promise.all(targets.map(async daemon => {
     const ctx: DaemonProbeContext = { daemon, fetch: fetchFn, secret, timeoutMs };
-    return await probeDaemonSession(ctx, sessionId, observedAt, includeRaw);
+    return await probeDaemonSession(ctx, sessionId, observedAt, output);
   }));
   const hit = outcomes.find((outcome): outcome is Extract<SessionProbeOutcome, { kind: 'ok' }> => (
     outcome.kind === 'ok'
@@ -288,7 +311,7 @@ async function probeDaemonSession(
   ctx: DaemonProbeContext,
   sessionId: string,
   observedAt: number,
-  includeRaw: boolean,
+  output: { includeRaw: boolean; includeTask: boolean },
 ): Promise<SessionProbeOutcome> {
   const encoded = encodeURIComponent(sessionId);
   try {
@@ -316,7 +339,7 @@ async function probeDaemonSession(
       session: normalizeSessionRow(row, {
         observedAt,
         probe: probeFrom('ok', ctx.daemon),
-        includeRaw,
+        ...output,
       }),
     };
   } catch (err) {

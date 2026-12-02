@@ -1,4 +1,5 @@
 import type { ProtectedHttpEgressPolicy } from '../protected-http-egress.js';
+import type { PluginBytedcliOperationPresetsContribution } from './bytedcli-operation-presets-protocol.js';
 
 export type PluginRuntime = 'cli' | 'service';
 export type PluginServiceMode = 'manual' | 'auto';
@@ -79,12 +80,53 @@ export interface PluginCommandEntry {
 
 /** Public, install-time declaration of Lark slash commands routed to a plugin service. */
 export interface PluginCommandsContribution {
+  /** Receive a host-authenticated /close notification only after a clean explicit close. */
+  afterClose?: true;
+  /** This close hook owns classification, replacing the legacy closed-name migration. */
+  replacesCloseTag?: true;
   schemaVersion: 1;
   endpoint: string;
   commands: PluginCommandEntry[];
 }
 
+/** One external webhook route exposed at `POST /webhook/plugin/<pluginId><path>`. */
+export interface PluginWebhookRouteEntry {
+  /** Relative route path under `/webhook/plugin/<pluginId>` (starts with `/`, no trailing `/`). */
+  path: string;
+  /** When true, matches exact `path` or any sub-path under `path/*`. */
+  prefix?: true;
+  /** Optional upstream path on the plugin loopback HTTP server (defaults to the matched path). */
+  endpoint?: string;
+  /** Optional per-route request body byte limit (1..5 MiB; defaults to contribution maxBodyBytes or 1 MiB). */
+  maxBodyBytes?: number;
+}
+
+/** Public, install-time declaration of external webhook routes routed to a plugin service. */
+export interface PluginWebhooksContribution {
+  schemaVersion: 1;
+  /** Optional default request body byte limit across routes (1..5 MiB; defaults to 1 MiB). */
+  maxBodyBytes?: number;
+  routes: PluginWebhookRouteEntry[];
+}
+
+export type PluginImUserBridgeCapability = 'status' | 'send' | 'react';
+
+export interface PluginImUserBridgeEndpoints {
+  status: string;
+  send: string;
+  react?: string;
+}
+
+/** Public, install-time declaration of a user-identity IM bridge exposed by a plugin service. */
+export interface PluginImUserBridgeContribution {
+  schemaVersion: 1;
+  platforms: string[];
+  capabilities: PluginImUserBridgeCapability[];
+  endpoints: PluginImUserBridgeEndpoints;
+}
+
 export interface PluginContributions {
+  bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
   skills?: PluginSkillEntry[];
   dashboard?: PluginDashboardEntry[];
   mcp?: PluginMcpContribution;
@@ -92,6 +134,9 @@ export interface PluginContributions {
   service?: PluginServiceContribution;
   cardActions?: PluginCardActionsContribution;
   commands?: PluginCommandsContribution;
+  webhooks?: PluginWebhooksContribution;
+  imUserBridge?: PluginImUserBridgeContribution;
+  prerequisites?: PluginRuntimeEntrypoint;
 }
 
 /** Installation-time scan result before MCP details are moved to private
@@ -109,6 +154,8 @@ export interface BotmuxPluginManifest {
     plugins?: string[];
   };
   service?: PluginServiceConfig;
+  /** Opt in to install-time preparation and a live check before enabling. */
+  prerequisites?: true;
 }
 
 export interface PluginPackageManifest {
@@ -120,17 +167,27 @@ export interface PluginPackageManifest {
   botmux: BotmuxPluginManifest;
 }
 
+export type InstalledPluginSource =
+  | {
+      type: 'npm' | 'local';
+      spec: string;
+      link?: boolean;
+    }
+  | {
+      type: 'github-release';
+      repo: string;
+      tag: string;
+      asset: string;
+      integrity: string;
+    };
+
 export interface InstalledPluginRecord {
   id: string;
   packageName: string;
   version: string;
   description?: string;
   integrity?: string;
-  source: {
-    type: 'npm' | 'local';
-    spec: string;
-    link?: boolean;
-  };
+  source: InstalledPluginSource;
   manifest: BotmuxPluginManifest;
   contributions?: PluginContributions;
   installedAt: string;
@@ -161,6 +218,7 @@ export interface PluginServiceState {
   updatedAt: string;
   status?: string;
   pid?: number;
+  processStart?: string;
   port?: number;
   openUrl?: string;
   healthUrl?: string;
@@ -178,4 +236,6 @@ export interface PluginMaterializedFile {
   service?: Array<{ name: string }>;
   cardActions?: PluginCardActionsContribution;
   commands?: PluginCommandsContribution;
+  webhooks?: PluginWebhooksContribution;
+  imUserBridge?: PluginImUserBridgeContribution;
 }

@@ -18,6 +18,7 @@ vi.mock('../src/im/lark/client.js', async () => ({
   getChatNameAndMode: vi.fn(async () => ({ name: null, mode: 'group' })),
 }));
 vi.mock('../src/core/worker-pool.js', async () => ({
+  dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   ...await vi.importActual<any>('../src/core/worker-pool.js'), forkWorker: mocks.fork,
 }));
 
@@ -154,7 +155,14 @@ it('/resume evicts a live codex-pool command placeholder at the anchor, restores
   expect(store.getOwnedSession(placeholder.sessionId)?.status).toBe('closed');
   expect(getSessionGroup(CHAT)?.lastSessionId).toBe(real.sessionId);
   await vi.waitFor(() => expect(publish).toHaveBeenCalledWith({
-    type: 'session.update', body: { sessionId: real.sessionId, patch: { status: 'active', closedAt: null } },
+    type: 'session.update',
+    body: {
+      sessionId: real.sessionId,
+      patch: {
+        status: 'active', closedAt: null, restoreFailed: null,
+        queuedActivationPending: null, queuedActivationTailCount: null,
+      },
+    },
   }));
   publish.mockRestore();
 });
