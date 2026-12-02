@@ -13,6 +13,11 @@ setup:
   cli: codex
   workingDir: /home/node
   openPlatformAuto: false
+# With setup.enabled=false, the runtime can load a verified release binary
+# into the Pod when the image only supplies its system and CLI dependencies.
+releaseBinary:
+  url: ""
+  sha256: ""
 service:
   type: ClusterIP
   dashboardPort: 7891
