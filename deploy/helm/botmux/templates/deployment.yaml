@@ -1,7 +1,8 @@
 {{- $releaseBinary := .Values.releaseBinary }}
-{{- if $releaseBinary.url }}
+{{- $useReleaseBinary := or $releaseBinary.existingClaim $releaseBinary.url }}
+{{- if $useReleaseBinary }}
   {{- if .Values.setup.enabled }}
-    {{- fail "releaseBinary.url requires setup.enabled=false" }}
+    {{- fail "releaseBinary requires setup.enabled=false" }}
   {{- end }}
   {{- if not (regexMatch "^[a-f0-9]{64}$" $releaseBinary.sha256) }}
     {{- fail "releaseBinary.sha256 must be a lowercase SHA-256 checksum" }}
@@ -104,26 +105,37 @@ spec:
             - name: home
               mountPath: /home/node
         {{- end }}
-        {{- if $releaseBinary.url }}
+        {{- if $useReleaseBinary }}
         - name: install-release-binary
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["sh", "-ec"]
           args:
             - |
+              {{- if $releaseBinary.existingClaim }}
+              cp /release-cache/botmux /opt/botmux/botmux.tmp
+              {{- else }}
               curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
                 --retry 5 --max-time 180 "$BOTMUX_ASSET_URL" --output /opt/botmux/botmux.tmp
+              {{- end }}
               printf '%s  %s\n' "$BOTMUX_ASSET_SHA256" /opt/botmux/botmux.tmp | sha256sum -c -
               chmod 0755 /opt/botmux/botmux.tmp
               mv /opt/botmux/botmux.tmp /opt/botmux/botmux
           env:
+            {{- if not $releaseBinary.existingClaim }}
             - name: BOTMUX_ASSET_URL
               value: {{ $releaseBinary.url | quote }}
+            {{- end }}
             - name: BOTMUX_ASSET_SHA256
               value: {{ $releaseBinary.sha256 | quote }}
           volumeMounts:
             - name: release-binary
               mountPath: /opt/botmux
+            {{- if $releaseBinary.existingClaim }}
+            - name: release-cache
+              mountPath: /release-cache
+              readOnly: true
+            {{- end }}
         {{- end }}
       containers:
         {{- if .Values.setup.enabled }}
@@ -204,13 +216,13 @@ spec:
         - name: supervisor
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if $releaseBinary.url }}
+          {{- if $useReleaseBinary }}
           command: ["/opt/botmux/botmux", "__supervisor"]
           {{- else }}
           command: ["/usr/local/bin/botmux", "__supervisor"]
           {{- end }}
           env:
-            {{- if $releaseBinary.url }}
+            {{- if $useReleaseBinary }}
             - name: PATH
               value: /opt/botmux:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
             {{- end }}
@@ -244,7 +256,7 @@ spec:
           volumeMounts:
             - name: home
               mountPath: /home/node
-            {{- if $releaseBinary.url }}
+            {{- if $useReleaseBinary }}
             - name: release-binary
               mountPath: /opt/botmux
               readOnly: true
@@ -254,10 +266,16 @@ spec:
         - name: home
           persistentVolumeClaim:
             claimName: {{ include "botmux.fullname" . }}-home
-        {{- if $releaseBinary.url }}
+        {{- if $useReleaseBinary }}
         - name: release-binary
           emptyDir:
             sizeLimit: 300Mi
+        {{- end }}
+        {{- if $releaseBinary.existingClaim }}
+        - name: release-cache
+          persistentVolumeClaim:
+            claimName: {{ $releaseBinary.existingClaim | quote }}
+            readOnly: true
         {{- end }}
         {{- if .Values.setup.enabled }}
         - name: codex-config

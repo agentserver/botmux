@@ -17,6 +17,8 @@ setup:
 # into the Pod when the image only supplies its system and CLI dependencies.
 releaseBinary:
   url: ""
+  # A preseeded PVC containing a file named botmux can supply the binary.
+  existingClaim: ""
   sha256: ""
 service:
   type: ClusterIP
