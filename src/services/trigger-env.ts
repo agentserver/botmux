@@ -1,4 +1,5 @@
 import { sanitizePerBotEnv, sessionEnvLock } from '../core/per-bot-env.js';
+import { isRemoteBackendId } from '../core/remote-cli-ids.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 
 /** Validate the full map so the caller never unknowingly loses an override. */
@@ -22,16 +23,16 @@ export function triggerEnvDigest(env: Record<string, string>): string {
 }
 
 export function supportsTriggerEnvLaunch(launch: {
-  cliId: string;
   backendType: string;
-  wrapperCli?: string;
+  adoptMode?: boolean;
+  adoptedFrom?: unknown;
   cliLaunchMode?: string;
   codexProfile?: string | null;
   cliInstanceBinding?: unknown;
   existingAppServerEndpoint?: string;
   credentialsSourceDir?: string;
 }): boolean {
-  return launch.cliId === 'codex' && (launch.backendType === 'tmux' || launch.backendType === 'pty')
-    && !launch.wrapperCli && !launch.cliLaunchMode && !launch.codexProfile && !launch.cliInstanceBinding
+  return !isRemoteBackendId(launch.backendType) && launch.backendType !== 'orca'
+    && !launch.adoptMode && !launch.adoptedFrom && !launch.cliLaunchMode && !launch.codexProfile && !launch.cliInstanceBinding
     && !launch.existingAppServerEndpoint && !launch.credentialsSourceDir;
 }

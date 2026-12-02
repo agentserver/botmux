@@ -23919,10 +23919,10 @@ function forkWorkerPrepared(
   );
   if (ds.triggerEnv && !supportsTriggerEnvLaunch({
     ...agentCfg, backendType: resolvedBackendType, codexProfile: ds.session.codexProfile,
-    cliInstanceBinding: ds.session.cliInstanceBinding, credentialsSourceDir: botCfg.credentialsSourceDir,
+    cliInstanceBinding: ds.session.cliInstanceBinding, credentialsSourceDir: botCfg.credentialsSourceDir, adoptedFrom: ds.session.adoptedFrom,
     existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
   })) {
-    throw new Error('This Codex launch does not support trigger environment overrides');
+    throw new Error('This harness cannot be launched with trigger environment overrides');
   }
   if (ds.session.cliId !== agentCfg.cliId || ds.session.backendType !== resolvedBackendType) {
     ds.session.cliId = agentCfg.cliId;

@@ -1188,8 +1188,8 @@ async function dispatchSessionTurn(
       || req.target.chatId !== undefined || req.target.rootMessageId !== undefined
       || req.actor || req.runAs !== undefined || req.payloadTrusted || bot.assistantMode || bot.codexInstancePool
       || isNativeGatewayCoreProcess()
-      || !supportsTriggerEnvLaunch({ ...bot, backendType: bot.backendType ?? config.daemon.backendType })) {
-      return { ok: false, triggerId, errorCode: 'bad_request', error: 'Environment overrides require an async virtual turn on a local Codex bot with tmux or PTY' };
+      || !supportsTriggerEnvLaunch({ ...bot, backendType: plannedOpeningBackendType({ session: {} }, bot.cliId, bot) })) {
+      return { ok: false, triggerId, errorCode: 'bad_request', error: 'Environment overrides require an async virtual turn with a locally launched harness' };
     }
   }
 

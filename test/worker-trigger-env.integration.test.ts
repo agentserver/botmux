@@ -8,17 +8,22 @@ import { killProcessTree } from './helpers/process-tree.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import type { DaemonToWorker } from '../src/types.js';
 
-it('injects separate request keys into concurrent Codex PTYs and keeps the default for ordinary sessions', async () => {
+it('injects separate request keys into concurrent harnesses and keeps the default for ordinary sessions', async () => {
   const root = mkdtempSync(join(tmpdir(), 'botmux-trigger-env-worker-'));
-  const fixtures = ['fixture-tenant-a', 'fixture-tenant-b', undefined].map((key, index) => {
+  const fixtures = ([
+    ['codex', 'fixture-tenant-a'],
+    ['codex', 'fixture-tenant-b'],
+    ['claude-code', 'fixture-tenant-c'],
+    ['codex', undefined],
+  ] as const).map(([cliId, key], index) => {
     const home = join(root, String(index));
     const report = join(home, 'invocations.jsonl');
-    const cli = join(home, 'fake-codex');
+    const cli = join(home, `fake-${cliId}`);
     mkdirSync(home);
     writeFileSync(cli, `#!/usr/bin/env node
 const fs = require('node:fs');
 const argv = process.argv.slice(2);
-if (argv.includes('--version')) { console.log('codex-cli 0.1.0'); process.exit(0); }
+if (argv.includes('--version')) { console.log(${JSON.stringify(cliId === 'codex' ? 'codex-cli 0.1.0' : '2.1.0 (Claude Code)')}); process.exit(0); }
 if (argv.includes('--help')) { process.exit(0); }
 fs.appendFileSync(${JSON.stringify(report)}, JSON.stringify({ key: process.env.PROVIDER_API_KEY, argv }) + '\\n');
 process.stdin.resume();
@@ -36,7 +41,7 @@ setInterval(() => {}, 1000);
     const exited = new Promise<void>(done => child.once('exit', () => done()));
     const sessionId = randomUUID();
     child.send({ type: 'init', sessionId, chatId: `http_async_${sessionId}`, rootMessageId: '', workingDir: home,
-      cliId: 'codex', cliPathOverride: cli, backendType: 'pty', prompt: '', apiOnly: true,
+      cliId, cliPathOverride: cli, backendType: 'pty', prompt: '', apiOnly: true,
       larkAppId: 'fixture-bot', larkAppSecret: '', ...(key ? { triggerEnv: { PROVIDER_API_KEY: key } } : {}),
     } satisfies DaemonToWorker);
     return { child, exited, key, logs, report };

@@ -163,7 +163,7 @@ export interface TriggerRequest {
      *  only from trusted-host callers, never on the unauthenticated core-only
      *  loopback route. */
     workingDir?: string;
-    /** Environment overrides for a Codex launch submitted by a trusted host. */
+    /** Environment overrides for a local harness launch submitted by a trusted host. */
     env?: Record<string, string>;
   };
 }

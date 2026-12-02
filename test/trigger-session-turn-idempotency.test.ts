@@ -183,9 +183,21 @@ describe('trigger environment overrides', () => {
     expect(JSON.stringify(ds.session)).not.toContain(env.PROVIDER_API_KEY);
   });
 
-  it('refuses environment overrides for a non-Codex CLI', async () => {
+  it('uses the same launch path for a local non-Codex harness', async () => {
+    mockGetBot.mockReturnValue({ config: { cliId: 'claude-code', apiOnly: true } });
     const ds = existingDs();
+    ds.session.triggerEnvDigest = triggerEnvDigest(env);
     const result = await triggerSessionTurn(followUpReq('env-other-cli'), {
+      larkAppId: APP, activeSessions: activeWith(ds), triggerEnv: env,
+    });
+    expect(result.ok).toBe(true);
+    expect(mockForkWorker.mock.calls[0]?.[0]).toMatchObject({ triggerEnv: env });
+  });
+
+  it('refuses environment overrides when the harness is launched remotely', async () => {
+    mockGetBot.mockReturnValue({ config: { cliId: 'remote-runner', apiOnly: true } });
+    const ds = existingDs();
+    const result = await triggerSessionTurn(followUpReq('env-remote'), {
       larkAppId: APP, activeSessions: activeWith(ds), triggerEnv: env,
     });
     expect(result).toMatchObject({ ok: false, errorCode: 'bad_request' });
