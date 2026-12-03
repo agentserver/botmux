@@ -9,8 +9,14 @@ on:
   workflow_dispatch:
     inputs:
       botmux_version:
-        description: 上游 Botmux Release 版本（留空使用 Dockerfile 固定版本）
-        required: false
+        description: 要安装的 npm botmux 版本（与镜像 tag 分开指定）
+        required: true
+        default: latest
+        type: string
+      codex_version:
+        description: 要安装的 Codex CLI 版本
+        required: true
+        default: latest
         type: string
       tag:
         description: 自定义镜像 tag（留空则用 commit SHA）
@@ -78,7 +84,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            BOTMUX_VERSION_OVERRIDE=${{ inputs.botmux_version }}
+            BOTMUX_VERSION=${{ inputs.botmux_version || 'latest' }}
+            CODEX_VERSION=${{ inputs.codex_version || 'latest' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
