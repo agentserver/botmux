@@ -27,7 +27,8 @@ ARG CODEX_VERSION=latest
 RUN set -eu; \
     CODEX_RELEASE="$CODEX_VERSION" CODEX_INSTALL_DIR=/usr/local/bin CODEX_HOME=/usr/local/share/codex CODEX_NON_INTERACTIVE=1 \
     sh -c 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'; \
-    chown -R node:node /usr/local/share/codex /usr/local/bin/codex /usr/local/bin/codex-code-mode-host; \
+    chown -R node:node /usr/local/share/codex; \
+    chown -h node:node /usr/local/bin/codex; \
     codex --version
 
 WORKDIR /home/node
