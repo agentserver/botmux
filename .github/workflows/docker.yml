@@ -91,7 +91,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # ── byted 内网工具变体：继承本次 botmux base，追加 bkectl + bytedcli + lark-cli ──
+  # ── byted 内网工具变体：追加 bkectl、bytedcli、lark-cli 和 bytedproxyctl ──
   # 跑在 k8s-sg 自建 runner 上——它能访问 bkectl 安装脚本、BVC 发布包、内网 npm，
   # 以及 ghcr.io（拉 base 镜像）
   # 与内网镜像仓（推产物，registry 地址由 vars.ICM_REGISTRY 提供，避免把内网 host
@@ -100,8 +100,41 @@ jobs:
     needs: build-and-push
     runs-on: k8s-sg
     timeout-minutes: 30
+    env:
+      BYTED_PROXY_REVISION: 61b4db57cdd8792cd91b4269501cb04e29b8c0e7
     steps:
       - uses: actions/checkout@v6
+
+      - name: Prepare pinned byted-proxy source
+        shell: bash
+        env:
+          BYTED_PROXY_REPOSITORY: ${{ vars.BYTED_PROXY_REPOSITORY }}
+          CODE_BYTED_USERNAME: ${{ secrets.CODE_BYTED_USERNAME }}
+          CODE_BYTED_TOKEN: ${{ secrets.CODE_BYTED_TOKEN }}
+        run: |
+          if [[ -z "$BYTED_PROXY_REPOSITORY" || -z "$CODE_BYTED_USERNAME" || -z "$CODE_BYTED_TOKEN" ]]; then
+            echo 'Configure BYTED_PROXY_REPOSITORY and the Code Byted read credentials.' >&2
+            exit 1
+          fi
+          checkout_dir="$(mktemp -d "$RUNNER_TEMP/byted-proxy-checkout.XXXXXX")"
+          askpass="$(mktemp "$RUNNER_TEMP/byted-proxy-askpass.XXXXXX")"
+          trap 'rm "$askpass"' EXIT
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "$CODE_BYTED_USERNAME" ;;
+            *Password*) printf '%s\n' "$CODE_BYTED_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 700 "$askpass"
+          git -C "$checkout_dir" init --quiet
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$checkout_dir" \
+            -c credential.helper= fetch --quiet --no-tags --depth=1 "$BYTED_PROXY_REPOSITORY" "$BYTED_PROXY_REVISION"
+          test "$(git -C "$checkout_dir" rev-parse FETCH_HEAD)" = "$BYTED_PROXY_REVISION"
+          mkdir "$RUNNER_TEMP/byted-proxy-source"
+          git -C "$checkout_dir" archive FETCH_HEAD -- go.mod go.sum cmd/bytedproxyctl internal \
+            | tar -x -C "$RUNNER_TEMP/byted-proxy-source"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -148,10 +181,13 @@ jobs:
           # BVC 当前发布包仅支持 amd64，与 k8s-sg runner 一致。
           platforms: linux/amd64
           push: true
+          build-contexts: |
+            byted_proxy=${{ runner.temp }}/byted-proxy-source
           # 可从内网 GHCR 缓存读取同一个 manifest digest（变量含镜像仓和路径前缀）。
           build-args: |
             BASE_IMAGE=${{ vars.GHCR_PULL_MIRROR || 'ghcr.io' }}/${{ github.repository_owner }}/botmux@${{ needs.build-and-push.outputs.digest }}
+            BYTED_PROXY_REVISION=${{ env.BYTED_PROXY_REVISION }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ vars.ICM_REGISTRY }}/agentserver/botmux:master
+          cache-to: type=inline
