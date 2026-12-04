@@ -26,7 +26,7 @@ ARG LARK_CLI_VERSION=latest
 # BVC 当前发布包仅支持 linux/amd64；bkectl 从 sre/tce/srectl 获取。
 RUN test "$TARGETARCH" = amd64 \
     && apt-get update \
-    && apt-get install -y --no-install-recommends bash \
+    && apt-get install -y --no-install-recommends bash openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \
@@ -55,4 +55,5 @@ USER node
 RUN --network=none command -v bkectl && BKECTL_DISABLE_AUTO_UPDATE=1 bkectl version \
     && command -v lark-cli && lark-cli --version \
     && bytedproxyctl --version \
+    && ssh -V && command -v ssh-keygen \
     && ! command -v bytedcli
