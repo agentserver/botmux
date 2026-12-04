@@ -101,7 +101,7 @@ jobs:
     runs-on: k8s-sg
     timeout-minutes: 30
     env:
-      BYTED_PROXY_REVISION: 61b4db57cdd8792cd91b4269501cb04e29b8c0e7
+      BYTED_PROXY_REVISION: 1c7f56964e3313ae01736a0ced6bd9fccd2537ac
     steps:
       - uses: actions/checkout@v6
 
