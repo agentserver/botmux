@@ -91,7 +91,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # ── byted 内网工具变体：追加 bkectl、bytedcli、lark-cli 和 bytedproxyctl ──
+  # ── byted 内网工具变体：追加 bkectl、lark-cli 和 bytedproxyctl ──
   # 跑在 k8s-sg 自建 runner 上——它能访问 bkectl 安装脚本、BVC 发布包、内网 npm，
   # 以及 ghcr.io（拉 base 镜像）
   # 与内网镜像仓（推产物，registry 地址由 vars.ICM_REGISTRY 提供，避免把内网 host
