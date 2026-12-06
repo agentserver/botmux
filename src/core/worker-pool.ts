@@ -23451,6 +23451,24 @@ function executionPolicyFor(appId: string) {
   return resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, botExecutionConcurrency);
 }
 const executionCapacityPublished = new WeakMap<DaemonSession, string>();
+function notifyExecutionCapacityTerminalWaiters(ds: DaemonSession): boolean {
+  if (executionCapacitySessionOwners.get(ds.session.sessionId) !== ds) return true;
+  const record = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
+  let notified = true;
+  for (const request of record?.history ?? []) {
+    if (request.state !== 'terminal' || (request.outcome !== 'rejected' && request.outcome !== 'cancelled')) continue;
+    const options = executionCapacityWaiterOptions.get(request.id);
+    if (!options) continue;
+    try {
+      options.onDeferredLaunchFailed?.(request.turnId, new Error(record?.reason ?? 'capacity request rejected'));
+      if (executionCapacityWaiterOptions.get(request.id) === options) executionCapacityWaiterOptions.delete(request.id);
+    } catch (error) {
+      notified = false;
+      logger.error(`[${tag(ds)}] Capacity terminal notification failed: ${String(error)}`);
+    }
+  }
+  return notified;
+}
 function refreshExecutionCapacityOwner(ds: DaemonSession): void {
   const id = ds.session.sessionId;
   if (executionCapacitySessionOwners.get(id) !== ds) return;
@@ -23466,7 +23484,7 @@ function publishExecutionCapacity(ds: DaemonSession): void {
   const fresh = sessionStore.getOwnedSession(ds.session.sessionId);
   if (fresh) ds.session.executionCapacity = fresh.executionCapacity;
   const value = JSON.stringify(ds.session.executionCapacity ?? null);
-  refreshExecutionCapacityOwner(ds);
+  if (notifyExecutionCapacityTerminalWaiters(ds)) refreshExecutionCapacityOwner(ds);
   if (executionCapacityPublished.get(ds) === value) return;
   executionCapacityPublished.set(ds, value);
   dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
