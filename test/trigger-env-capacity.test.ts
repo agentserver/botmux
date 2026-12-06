@@ -11,6 +11,7 @@ import * as workerPool from '../src/core/worker-pool.js';
 import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot } from '../src/core/trigger-session.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as asyncStore from '../src/services/async-trigger-store.js';
+import { cancelWaitingExecutionCapacity } from '../src/services/execution-capacity.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { TriggerRequest, TriggerResponse } from '../src/services/trigger-types.js';
 
@@ -158,4 +159,25 @@ it.each([false, true])('settles a queued env refusal after a daemon restart (key
     expect(await post('waiting-restart')).toMatchObject({ state: 'failed', idempotent: true });
     expect(spawn).toHaveBeenCalledOnce();
   }
+});
+
+it.each(['timeout', 'cancel'] as const)('settles a terminal capacity waiter before discarding its callback (%s)', async change => {
+  const busy = await post('busy');
+  const busySession = [...activeSessions.values()].find(ds => ds.session.sessionId === busy.target?.sessionId)!;
+  busySession.worker!.emit('message', { type: 'worker_ipc_ready' });
+  const queued = await post('waiting');
+  const waiting = [...activeSessions.values()].find(ds => ds.session.sessionId === queued.target?.sessionId)!;
+  expect(queued.action).toBe('queued');
+  if (change === 'cancel') {
+    expect(cancelWaitingExecutionCapacity(APP, waiting.session.sessionId)).toBe(true);
+    workerPool.drainExecutionCapacityQueue();
+  } else {
+    await vi.advanceTimersByTimeAsync(21_000);
+  }
+  expect(asyncStore.lookup(waiting.session.sessionId, queued.triggerId!)?.result.status).toBe('failed');
+  expect(await post('waiting')).toMatchObject({ ok: false, state: 'failed', idempotent: true, triggerId: queued.triggerId });
+  bot.executionConcurrency!.totalPerBot = 2;
+  workerPool.drainExecutionCapacityQueue();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(spawn).toHaveBeenCalledOnce();
 });
