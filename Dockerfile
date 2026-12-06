@@ -10,9 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgif7 libjpeg62-turbo librsvg2-2 fonts-noto-cjk fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src/botmux
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile
 COPY . .
+RUN bun install --frozen-lockfile
 ARG BOTMUX_VERSION=3.63.0.1
 RUN bun run build \
     && BOTMUX_VERIFY_BAKED_VERSION="${BOTMUX_VERSION}" bun scripts/build-bun-binary.mjs --out /out/botmux \
