@@ -31,9 +31,12 @@ jobs:
       - name: Verify published manifest
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/botmux:${{ inputs.tag }}
+          EXPECTED_REVISION: ab9994f469423ebd241230ef052f51a06e29f144
+          EXPECTED_VERSION: 3.63.0.1
         run: |
           docker buildx imagetools inspect "$IMAGE" --raw > manifest.json
           docker buildx imagetools inspect "$IMAGE" > manifest.txt
+          docker buildx imagetools inspect "$IMAGE" --format '{{json .Image}}' > config.json
           node <<'JS'
           const fs = require('node:fs');
           const index = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
@@ -41,5 +44,13 @@ jobs:
           if (!platforms.includes('linux/amd64') || !platforms.includes('linux/arm64')) throw new Error('Expected amd64 and arm64 manifests');
           const digest = fs.readFileSync('manifest.txt', 'utf8').match(/^Digest:\s+(sha256:[a-f0-9]{64})/m)?.[1];
           if (!digest) throw new Error('Missing manifest digest');
-          console.log(JSON.stringify({ image: process.env.IMAGE, digest, platforms }));
+          const images = JSON.parse(fs.readFileSync('config.json', 'utf8'));
+          const configs = images.architecture ? [images] : Object.values(images);
+          const targets = configs.filter(c => c.os === 'linux' && ['amd64', 'arm64'].includes(c.architecture));
+          if (targets.length < 2) throw new Error('Missing platform configs');
+          for (const config of targets) {
+            const labels = config.config?.Labels || {};
+            if (labels['org.opencontainers.image.revision'] !== process.env.EXPECTED_REVISION || labels['org.opencontainers.image.version'] !== process.env.EXPECTED_VERSION) throw new Error('Image source or version mismatch');
+          }
+          console.log(JSON.stringify({ image: process.env.IMAGE, digest, platforms, revision: process.env.EXPECTED_REVISION, version: process.env.EXPECTED_VERSION }));
           JS
