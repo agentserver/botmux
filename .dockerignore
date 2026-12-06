@@ -33,10 +33,7 @@ log/
 .cjadk/
 .trae/
 
-# Desktop app (not needed in container)
-build/
-electron-builder.yml
-src/desktop/
+# Desktop bridge modules and source assets are needed by the CLI source build.
 
 # Tests (test/ 目录保留：audit:domains 构建步骤需要遍历它)
 vitest.config.ts
