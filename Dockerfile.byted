@@ -19,31 +19,11 @@ RUN --mount=type=bind,from=byted_proxy,target=/src \
 FROM ${BASE_IMAGE}
 
 USER root
-ARG TARGETARCH
-ARG BKECTL_VERSION=1.0.0.885
 ARG LARK_CLI_VERSION=latest
 
-# BVC 当前发布包仅支持 linux/amd64；bkectl 从 sre/tce/srectl 获取。
-RUN test "$TARGETARCH" = amd64 \
-    && apt-get update \
+RUN apt-get update \
     && apt-get install -y --no-install-recommends bash openssh-client \
     && rm -rf /var/lib/apt/lists/*
-
-RUN set -eu; \
-    curl -fsSL --connect-timeout 5 --max-time 120 \
-      'http://luban-source.byted.org/repository/scm/api/v1/download_latest/?name=tao/modules/bvc' \
-      -o /tmp/bvc.tar.gz; \
-    mkdir -p /opt/bvc; \
-    tar -xzf /tmp/bvc.tar.gz -C /opt/bvc; \
-    rm /tmp/bvc.tar.gz; \
-    install -m 0755 /opt/bvc/bin/bvc /usr/local/bin/bvc
-
-RUN set -eu; \
-    mkdir -p /opt/bkectl; \
-    cd /opt/bkectl; \
-    IP_TYPE=ipv4 bvc clone sre/tce/srectl --version "$BKECTL_VERSION"; \
-    install -m 0755 /opt/bkectl/srectl/bkectl /usr/local/bin/bkectl; \
-    rm -rf /opt/bkectl
 
 RUN NPM_CONFIG_REGISTRY=http://bnpm.byted.org npm install -g "@larksuite/cli@${LARK_CLI_VERSION}" \
     && lark-cli --version \
@@ -52,8 +32,7 @@ RUN NPM_CONFIG_REGISTRY=http://bnpm.byted.org npm install -g "@larksuite/cli@${L
 COPY --from=bytedproxyctl-build --chmod=0755 /bytedproxyctl /usr/local/bin/bytedproxyctl
 
 USER node
-RUN --network=none command -v bkectl && BKECTL_DISABLE_AUTO_UPDATE=1 bkectl version \
-    && command -v lark-cli && lark-cli --version \
+RUN --network=none command -v lark-cli && lark-cli --version \
     && bytedproxyctl --version \
     && ssh -V && command -v ssh-keygen \
     && ! command -v bytedcli
