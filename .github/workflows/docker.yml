@@ -1,89 +1,45 @@
 name: Docker
-
 on:
-  push:
-    branches:
-      - master
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       botmux_version:
-        description: 本次源码构建写入二进制的版本
+        type: string
         required: true
         default: 3.63.0.1
-        type: string
       codex_version:
-        description: 要安装的 Codex CLI 版本
+        type: string
         required: true
         default: latest
-        type: string
       tag:
-        description: 自定义镜像 tag（留空则用 commit SHA）
-        required: false
         type: string
-
+        required: true
+        default: 3.63.0.1
 permissions:
   contents: read
-  packages: write
-
-concurrency:
-  group: docker-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
+  packages: read
 jobs:
-  build-and-push:
+  verify-image:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    # 暴露刚推送镜像的 manifest digest，供下游 bkectl 镜像按不可变引用消费
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Set up QEMU (multi-platform emulation)
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate Docker metadata (tags / labels)
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/botmux
-          # This fork release uses only the requested version tag and commit SHA.
-          # Keep existing latest consumers unchanged.
-          flavor: |
-            latest=false
-          tags: |
-            # master 分支 → :master
-            type=ref,event=branch
-            # workflow_dispatch 自定义 tag
-            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
-            # 兜底：commit SHA → :sha-<short-sha>
-            type=sha,prefix=sha-
-
-      - name: Build and push Docker image
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            BOTMUX_VERSION=${{ inputs.botmux_version || 'latest' }}
-            CODEX_VERSION=${{ inputs.codex_version || 'latest' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
+      - name: Verify published manifest
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/botmux:${{ inputs.tag }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE" --raw > manifest.json
+          docker buildx imagetools inspect "$IMAGE" > manifest.txt
+          node <<'JS'
+          const fs = require('node:fs');
+          const index = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+          const platforms = [...new Set((index.manifests || []).filter(m => m.platform?.os === 'linux' && ['amd64', 'arm64'].includes(m.platform?.architecture)).map(m => `${m.platform.os}/${m.platform.architecture}`))].sort();
+          if (!platforms.includes('linux/amd64') || !platforms.includes('linux/arm64')) throw new Error('Expected amd64 and arm64 manifests');
+          const digest = fs.readFileSync('manifest.txt', 'utf8').match(/^Digest:\s+(sha256:[a-f0-9]{64})/m)?.[1];
+          if (!digest) throw new Error('Missing manifest digest');
+          console.log(JSON.stringify({ image: process.env.IMAGE, digest, platforms }));
+          JS
