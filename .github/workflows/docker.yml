@@ -31,7 +31,7 @@ jobs:
       - name: Verify published manifest
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/botmux:${{ inputs.tag }}
-          EXPECTED_REVISION: ab9994f469423ebd241230ef052f51a06e29f144
+          EXPECTED_REVISION: 96dad9789f82effe4f3907c0953bc70004345ff1
           EXPECTED_VERSION: 3.63.0.1
         run: |
           docker buildx imagetools inspect "$IMAGE" --raw > manifest.json
