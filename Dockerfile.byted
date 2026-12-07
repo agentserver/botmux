@@ -30,9 +30,11 @@ RUN NPM_CONFIG_REGISTRY=http://bnpm.byted.org npm install -g "@larksuite/cli@${L
     && npm cache clean --force
 
 COPY --from=bytedproxyctl-build --chmod=0755 /bytedproxyctl /usr/local/bin/bytedproxyctl
+COPY --chmod=0755 deploy/docker/byted/bytedcli deploy/docker/byted/bkectl /usr/local/bin/
 
 USER node
 RUN --network=none command -v lark-cli && lark-cli --version \
     && bytedproxyctl --version \
     && ssh -V && command -v ssh-keygen \
-    && ! command -v bytedcli
+    && test "$(command -v bytedcli)" = /usr/local/bin/bytedcli \
+    && test "$(command -v bkectl)" = /usr/local/bin/bkectl
