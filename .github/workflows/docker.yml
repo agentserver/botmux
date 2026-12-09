@@ -1,5 +1,5 @@
 name: Docker
-run-name: Build botmux 3.64.0.1 internal image with CLI wrappers
+run-name: Build botmux 3.64.0.1 internal image with Codex 0.175.0
 on: workflow_dispatch
 
 permissions:
@@ -11,8 +11,8 @@ jobs:
     runs-on: k8s-sg
     timeout-minutes: 30
     env:
-      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.64.0.1-byted-codex-0.174.0-cli-wrappers
-      CODEX_VERSION: '0.174.0'
+      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.64.0.1-byted-codex-0.175.0-cli-wrappers
+      CODEX_VERSION: '0.175.0'
       BYTED_PROXY_REVISION: 1c7f56964e3313ae01736a0ced6bd9fccd2537ac
     steps:
       - uses: actions/checkout@v6
@@ -79,6 +79,7 @@ jobs:
           build-args: |
             BASE_IMAGE=${{ vars.GHCR_PULL_MIRROR || 'ghcr.io' }}/${{ github.repository_owner }}/botmux@sha256:047b6748c58491fc1cf6e1e574878b056cef82e8ac1695911d3e478084efed85
             BYTED_PROXY_REVISION=${{ env.BYTED_PROXY_REVISION }}
+            CODEX_VERSION=${{ env.CODEX_VERSION }}
             LARK_CLI_VERSION=1.0.100
           tags: ${{ env.IMAGE }}
           labels: |
@@ -100,6 +101,10 @@ jobs:
             test "$codex_version" = "codex-cli $1"
             printf "%s\n" "$codex_version"
             codex app-server --help >/dev/null
+            printf "%s\n" "{\"value\":42}" | jq -e ".value == 42"
+            printf "%s\n" "botmux" | rg -x botmux
+            /bin/ps -p 1 -o pid=
+            file -b /bin/sh
             bytedproxyctl --version
             lark-cli --version
             test "$(command -v bytedcli)" = /usr/local/bin/bytedcli
