@@ -1,5 +1,5 @@
 name: Docker
-run-name: Build botmux 3.63.0.1 internal image with Codex 0.174.0
+run-name: Build botmux 3.63.0.1 internal image with Python
 on: workflow_dispatch
 
 permissions:
@@ -11,7 +11,7 @@ jobs:
     runs-on: k8s-sg
     timeout-minutes: 30
     env:
-      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.63.0.1-byted-codex-0.174.0
+      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.63.0.1-byted-codex-0.174.0-python.1
       CODEX_VERSION: '0.174.0'
       BYTED_PROXY_REVISION: 1c7f56964e3313ae01736a0ced6bd9fccd2537ac
     steps:
@@ -84,6 +84,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/agentserver/botmux
             org.opencontainers.image.version=3.63.0.1
+            org.opencontainers.image.revision=${{ github.sha }}
             io.github.agentserver.codex.version=${{ env.CODEX_VERSION }}
             org.opencontainers.image.base.digest=sha256:eef9f5fbe419e11f15fa4951d05bb3931df50cc2a1151ad65433e933a229e3d2
 
