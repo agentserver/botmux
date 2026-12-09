@@ -22,11 +22,13 @@ USER root
 ARG TARGETARCH
 ARG BKECTL_VERSION=1.0.0.885
 ARG LARK_CLI_VERSION=latest
+ENV VIRTUAL_ENV=/opt/botmux-python
 
 # BVC 当前发布包仅支持 linux/amd64；bkectl 从 sre/tce/srectl 获取。
 RUN test "$TARGETARCH" = amd64 \
     && apt-get update \
-    && apt-get install -y --no-install-recommends bash openssh-client \
+    && apt-get install -y --no-install-recommends bash openssh-client python3 python3-venv \
+    && install -d -o node -g node "$VIRTUAL_ENV" \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \
@@ -51,8 +53,11 @@ RUN NPM_CONFIG_REGISTRY=http://bnpm.byted.org npm install -g "@larksuite/cli@${L
 
 COPY --from=bytedproxyctl-build --chmod=0755 /bytedproxyctl /usr/local/bin/bytedproxyctl
 
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 USER node
-RUN --network=none command -v bkectl && BKECTL_DISABLE_AUTO_UPDATE=1 bkectl version \
+RUN --network=none python3 -m venv "$VIRTUAL_ENV" \
+    && python --version && pip --version \
+    && command -v bkectl && BKECTL_DISABLE_AUTO_UPDATE=1 bkectl version \
     && command -v lark-cli && lark-cli --version \
     && bytedproxyctl --version \
     && ssh -V && command -v ssh-keygen \
