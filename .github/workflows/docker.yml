@@ -1,72 +1,18 @@
 name: Docker
-run-name: Build BotMux ${{ inputs.botmux_version }} internal image
-on:
-  workflow_dispatch:
-    inputs:
-      botmux_version:
-        description: 源码构建写入二进制的版本
-        required: true
-        default: '3.64.0.1'
-        type: string
-      codex_version:
-        description: Codex CLI 版本
-        required: true
-        default: '0.174.0'
-        type: string
-      tag:
-        description: 内网镜像标签
-        required: true
-        default: '3.64.0.1-byted-codex-0.174.0'
-        type: string
+run-name: Build botmux 3.64.0.1 internal image with CLI wrappers
+on: workflow_dispatch
 
 permissions:
   contents: read
-  packages: write
-
-concurrency:
-  group: docker-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  packages: read
 
 jobs:
-  build-base:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build BotMux from source
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            BOTMUX_VERSION=${{ inputs.botmux_version }}
-            CODEX_VERSION=${{ inputs.codex_version }}
-          tags: ghcr.io/${{ github.repository_owner }}/botmux:${{ inputs.tag }}-base
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ inputs.botmux_version }}
-          cache-from: type=gha,scope=fork-amd64
-          cache-to: type=gha,mode=max,scope=fork-amd64
-
   build-and-push-byted:
-    needs: build-base
     runs-on: k8s-sg
     timeout-minutes: 30
     env:
-      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:${{ inputs.tag }}
-      BOTMUX_VERSION: ${{ inputs.botmux_version }}
-      CODEX_VERSION: ${{ inputs.codex_version }}
+      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.64.0.1-byted-codex-0.174.0-cli-wrappers
+      CODEX_VERSION: '0.174.0'
       BYTED_PROXY_REVISION: 1c7f56964e3313ae01736a0ced6bd9fccd2537ac
     steps:
       - uses: actions/checkout@v6
@@ -105,7 +51,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 从 GHCR 或内网缓存按 digest 拉取编译后的基础镜像。
+      # 拉 base 镜像用（base 由上一个 job 推到 ghcr）
       - name: Login to GitHub Container Registry (pull base)
         uses: docker/login-action@v3
         with:
@@ -131,16 +77,16 @@ jobs:
           build-contexts: |
             byted_proxy=${{ runner.temp }}/byted-proxy-source
           build-args: |
-            BASE_IMAGE=${{ vars.GHCR_PULL_MIRROR || 'ghcr.io' }}/${{ github.repository_owner }}/botmux@${{ needs.build-base.outputs.digest }}
+            BASE_IMAGE=${{ vars.GHCR_PULL_MIRROR || 'ghcr.io' }}/${{ github.repository_owner }}/botmux@sha256:047b6748c58491fc1cf6e1e574878b056cef82e8ac1695911d3e478084efed85
             BYTED_PROXY_REVISION=${{ env.BYTED_PROXY_REVISION }}
             LARK_CLI_VERSION=1.0.100
           tags: ${{ env.IMAGE }}
           labels: |
             org.opencontainers.image.source=https://github.com/agentserver/botmux
-            org.opencontainers.image.version=${{ env.BOTMUX_VERSION }}
+            org.opencontainers.image.version=3.64.0.1
             org.opencontainers.image.revision=${{ github.sha }}
             io.github.agentserver.codex.version=${{ env.CODEX_VERSION }}
-            org.opencontainers.image.base.digest=${{ needs.build-base.outputs.digest }}
+            org.opencontainers.image.base.digest=sha256:047b6748c58491fc1cf6e1e574878b056cef82e8ac1695911d3e478084efed85
 
       - name: Verify tools and publish
         shell: bash
@@ -148,22 +94,23 @@ jobs:
           set -euo pipefail
           docker run --rm --network none --entrypoint /bin/sh "$IMAGE" -ec '
             version="$(botmux --version)"
-            test "$version" = "$1"
+            test "$version" = 3.64.0.1
             printf "botmux %s\n" "$version"
             codex_version="$(codex --version)"
-            test "$codex_version" = "codex-cli $2"
+            test "$codex_version" = "codex-cli $1"
             printf "%s\n" "$codex_version"
             codex app-server --help >/dev/null
             bytedproxyctl --version
             lark-cli --version
-            if command -v bkectl >/dev/null || command -v bvc >/dev/null; then
-              echo "Unexpected bkectl or BVC command in image" >&2
-              exit 1
-            fi
+            test "$(command -v bytedcli)" = /usr/local/bin/bytedcli
+            test "$(command -v bkectl)" = /usr/local/bin/bkectl
+            sh -n /usr/local/bin/bytedcli
+            sh -n /usr/local/bin/bkectl
+            ! command -v bvc >/dev/null
             test ! -e /opt/bkectl
             test ! -e /opt/bvc
-            echo "Verified that bkectl and BVC are absent"
-          ' verify "$BOTMUX_VERSION" "$CODEX_VERSION"
+            echo "Verified CLI wrappers and absence of standalone bkectl and BVC"
+          ' verify "$CODEX_VERSION"
           push_log=$(mktemp)
           docker image push "$IMAGE" | tee "$push_log"
           digest=$(awk '/ digest: sha256:/ {print $3}' "$push_log")
