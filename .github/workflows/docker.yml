@@ -156,13 +156,14 @@ jobs:
             codex app-server --help >/dev/null
             bytedproxyctl --version
             lark-cli --version
-            if command -v bkectl >/dev/null || command -v bvc >/dev/null; then
-              echo "Unexpected bkectl or BVC command in image" >&2
-              exit 1
-            fi
+            test "$(command -v bytedcli)" = /usr/local/bin/bytedcli
+            test "$(command -v bkectl)" = /usr/local/bin/bkectl
+            sh -n /usr/local/bin/bytedcli
+            sh -n /usr/local/bin/bkectl
+            ! command -v bvc >/dev/null
             test ! -e /opt/bkectl
             test ! -e /opt/bvc
-            echo "Verified that bkectl and BVC are absent"
+            echo "Verified bytedproxyctl command wrappers"
           ' verify "$BOTMUX_VERSION" "$CODEX_VERSION"
           push_log=$(mktemp)
           docker image push "$IMAGE" | tee "$push_log"
