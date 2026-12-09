@@ -37,8 +37,8 @@ export function resolveEffectiveBotmuxVersion(options: EffectiveBotmuxVersionOpt
 
 export function normalizeBotmuxVersion(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
-  const version = raw.trim().replace(/^v/i, '');
-  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version) ? version : null;
+  const version = raw.trim().replace(/^(?:agentserver-)?v/i, '');
+  return /^\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?$/.test(version) ? version : null;
 }
 
 function resolveGitTagVersion(rootDir: string, execFile: GitDescribe = defaultExecFileSync as unknown as GitDescribe): string | null {

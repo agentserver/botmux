@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+ARG BASE_IMAGE=ghcr.io/agentserver/botmux:master
+
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS bytedproxyctl-build
+ARG TARGETOS
+ARG TARGETARCH
+ARG BYTED_PROXY_REVISION
+ARG GOPROXY=https://goproxy.cn,direct
+WORKDIR /src
+# The byted_proxy named build context supplies the pinned source.
+RUN --mount=type=bind,from=byted_proxy,target=/src \
+    --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
+      go build -mod=readonly -trimpath -buildvcs=false \
+        -ldflags "-X main.version=${BYTED_PROXY_REVISION:?}" \
+        -o /bytedproxyctl ./cmd/bytedproxyctl
+
+FROM ${BASE_IMAGE}
+
+USER root
+ARG LARK_CLI_VERSION=latest
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      bash openssh-client python3 python-is-python3 python3-pip python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python libraries in the local package directory for the system interpreter.
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: \
+      --target "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+      'PyYAML==6.0.4' 'cel-python==0.5.0'
+
+RUN NPM_CONFIG_REGISTRY=http://bnpm.byted.org npm install -g "@larksuite/cli@${LARK_CLI_VERSION}" \
+    && lark-cli --version \
+    && npm cache clean --force
+
+COPY --from=bytedproxyctl-build --chmod=0755 /bytedproxyctl /usr/local/bin/bytedproxyctl
+
+USER node
+RUN --network=none python --version \
+    && python -I -c 'import celpy, yaml; env = celpy.Environment(); assert bool(env.program(env.compile("1 + 1 == 2")).evaluate({})); assert yaml.safe_load("enabled: true") == {"enabled": True}' \
+    && command -v lark-cli && lark-cli --version \
+    && bytedproxyctl --version \
+    && ssh -V && command -v ssh-keygen \
+    && ! command -v bytedcli
