@@ -1,10 +1,13 @@
 name: Docker
-run-name: Build BotMux 3.65.0 internal image with Codex 0.175.0 and PR 4386
+run-name: Build BotMux 3.65.0 internal image with Asia/Shanghai timezone
 on: workflow_dispatch
 
 permissions:
   contents: read
   packages: write
+
+env:
+  RUNTIME_TIMEZONE: Asia/Shanghai
 
 jobs:
   build-base:
@@ -30,7 +33,8 @@ jobs:
           build-args: |
             BOTMUX_VERSION=3.65.0
             CODEX_VERSION=0.175.0
-          tags: ghcr.io/${{ github.repository_owner }}/botmux:3.65.0-byted-codex-0.175.0-pr4386-base
+            RUNTIME_TIMEZONE=${{ env.RUNTIME_TIMEZONE }}
+          tags: ghcr.io/${{ github.repository_owner }}/botmux:3.65.0-byted-codex-0.175.0-pr4386-shanghai-base
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -43,7 +47,7 @@ jobs:
     runs-on: k8s-sg
     timeout-minutes: 30
     env:
-      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.65.0-byted-codex-0.175.0-pr4386
+      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.65.0-byted-codex-0.175.0-pr4386-shanghai
       BOTMUX_VERSION: '3.65.0'
       CODEX_VERSION: '0.175.0'
       BYTED_PROXY_REVISION: 1c7f56964e3313ae01736a0ced6bd9fccd2537ac
@@ -140,7 +144,11 @@ jobs:
             file -b /bin/sh
             test "$(id -u)" = 1000
             test "$(id -g)" = 1000
-            test -r /usr/share/zoneinfo/Asia/Shanghai
+            test "$(readlink /etc/localtime)" = "/usr/share/zoneinfo/$3"
+            test "$(cat /etc/timezone)" = "$3"
+            env -u TZ codex debug prompt-input "Verify the configured OS timezone." > /tmp/codex-prompt-input.json
+            grep -Fq "<timezone>$3</timezone>" /tmp/codex-prompt-input.json
+            printf "Codex prompt timezone %s\n" "$3"
             ! command -v node >/dev/null
             bytedproxyctl --version
             lark-cli --version
@@ -152,7 +160,7 @@ jobs:
             test ! -e /opt/bkectl
             test ! -e /opt/bvc
             echo "Verified CLI wrappers and absence of standalone bkectl and BVC"
-          ' verify "$BOTMUX_VERSION" "$CODEX_VERSION"
+          ' verify "$BOTMUX_VERSION" "$CODEX_VERSION" "$RUNTIME_TIMEZONE"
           push_log=$(mktemp)
           docker image push "$IMAGE" | tee "$push_log"
           digest=$(awk '/ digest: sha256:/ {print $3}' "$push_log")

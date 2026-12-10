@@ -59,6 +59,12 @@ RUN set -eu; \
 
 WORKDIR /home/node
 
+# Codex obtains the timezone name from the OS localtime link on Linux.
+ARG RUNTIME_TIMEZONE=Etc/UTC
+RUN test -f "/usr/share/zoneinfo/$RUNTIME_TIMEZONE" \
+    && ln -snf "/usr/share/zoneinfo/$RUNTIME_TIMEZONE" /etc/localtime \
+    && printf '%s\n' "$RUNTIME_TIMEZONE" > /etc/timezone
+
 # App home and default CLI working directory.
 RUN install -d -o node -g node /home/node/.botmux
 
