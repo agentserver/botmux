@@ -1,0 +1,169 @@
+name: Docker
+run-name: Package the BotMux 3.68.0 release binary with Codex 0.177.1
+on: workflow_dispatch
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Package the official BotMux release binary
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            BOTMUX_VERSION=3.68.0
+            CODEX_VERSION=0.177.1
+          tags: ghcr.io/${{ github.repository_owner }}/botmux:3.68.0-byted-codex-0.177.1-base
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=3.68.0
+          cache-from: type=gha,scope=fork-amd64
+          cache-to: type=gha,mode=max,scope=fork-amd64
+
+  build-and-push-byted:
+    needs: build-base
+    runs-on: k8s-sg
+    timeout-minutes: 30
+    env:
+      IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.68.0-byted-codex-0.177.1
+      BOTMUX_VERSION: '3.68.0'
+      CODEX_VERSION: '0.177.1'
+      BYTED_PROXY_REVISION: 1c7f56964e3313ae01736a0ced6bd9fccd2537ac
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Prepare pinned byted-proxy source
+        shell: bash
+        env:
+          BYTED_PROXY_REPOSITORY: ${{ vars.BYTED_PROXY_REPOSITORY }}
+          CODE_BYTED_USERNAME: ${{ secrets.CODE_BYTED_USERNAME }}
+          CODE_BYTED_TOKEN: ${{ secrets.CODE_BYTED_TOKEN }}
+        run: |
+          if [[ -z "$BYTED_PROXY_REPOSITORY" || -z "$CODE_BYTED_USERNAME" || -z "$CODE_BYTED_TOKEN" ]]; then
+            echo 'Configure BYTED_PROXY_REPOSITORY and the Code Byted read credentials.' >&2
+            exit 1
+          fi
+          checkout_dir="$(mktemp -d "$RUNNER_TEMP/byted-proxy-checkout.XXXXXX")"
+          askpass="$(mktemp "$RUNNER_TEMP/byted-proxy-askpass.XXXXXX")"
+          trap 'rm "$askpass"' EXIT
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "$CODE_BYTED_USERNAME" ;;
+            *Password*) printf '%s\n' "$CODE_BYTED_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 700 "$askpass"
+          git -C "$checkout_dir" init --quiet
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$checkout_dir" \
+            -c credential.helper= fetch --quiet --no-tags --depth=1 "$BYTED_PROXY_REPOSITORY" "$BYTED_PROXY_REVISION"
+          test "$(git -C "$checkout_dir" rev-parse FETCH_HEAD)" = "$BYTED_PROXY_REVISION"
+          mkdir "$RUNNER_TEMP/byted-proxy-source"
+          git -C "$checkout_dir" archive FETCH_HEAD -- go.mod go.sum cmd/bytedproxyctl internal \
+            | tar -x -C "$RUNNER_TEMP/byted-proxy-source"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # 按 digest 拉取已验收的基础镜像。
+      - name: Login to GitHub Container Registry (pull base)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 推产物用（内网镜像仓；host 由仓库变量提供，凭据走 secrets）
+      - name: Login to internal image registry (push byted image)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.ICM_REGISTRY }}
+          username: ${{ secrets.ICM_USERNAME }}
+          password: ${{ secrets.ICM_PASSWORD }}
+      - name: Build internal image on the release base
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.byted
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          build-contexts: |
+            byted_proxy=${{ runner.temp }}/byted-proxy-source
+          build-args: |
+            BASE_IMAGE=${{ vars.GHCR_PULL_MIRROR || 'ghcr.io' }}/${{ github.repository_owner }}/botmux@${{ needs.build-base.outputs.digest }}
+            BYTED_PROXY_REVISION=${{ env.BYTED_PROXY_REVISION }}
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/agentserver/botmux
+            org.opencontainers.image.version=${{ env.BOTMUX_VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.github.agentserver.codex.version=${{ env.CODEX_VERSION }}
+            org.opencontainers.image.base.digest=${{ needs.build-base.outputs.digest }}
+
+      - name: Verify tools and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint /bin/sh "$IMAGE" -ec '
+            version="$(botmux --version)"
+            test "$version" = "$1"
+            printf "botmux %s\n" "$version"
+            codex_version="$(codex --version)"
+            test "$codex_version" = "codex-cli $2"
+            printf "%s\n" "$codex_version"
+            codex app-server --help >/dev/null
+            python3 --version
+            python3 -I -c "import celpy, yaml"
+            printf "%s\n" "{\"value\":42}" | jq -e ".value == 42"
+            printf "%s\n" "botmux" | rg -x botmux
+            /bin/ps -p 1 -o pid=
+            file -b /bin/sh
+            test "$(id -u)" = 1000
+            test "$(id -g)" = 1000
+            test -r /usr/share/zoneinfo/Asia/Shanghai
+            ! command -v node >/dev/null
+            bytedproxyctl --version
+            lark-cli --version
+            test "$(command -v bytedcli)" = /usr/local/bin/bytedcli
+            test "$(command -v bkectl)" = /usr/local/bin/bkectl
+            sh -n /usr/local/bin/bytedcli
+            sh -n /usr/local/bin/bkectl
+            ! command -v bvc >/dev/null
+            test ! -e /opt/bkectl
+            test ! -e /opt/bvc
+            echo "Verified CLI wrappers and absence of standalone bkectl and BVC"
+          ' verify "$BOTMUX_VERSION" "$CODEX_VERSION"
+          push_log=$(mktemp)
+          docker image push "$IMAGE" | tee "$push_log"
+          digest=$(awk '/ digest: sha256:/ {print $3}' "$push_log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          for attempt in {1..12}; do
+            if result=$(docker buildx imagetools inspect "$IMAGE" 2>&1) &&
+                [[ $(awk '$1=="Digest:" {print $2}' <<<"$result") == "$digest" ]]; then
+              printf '%s\n' "$result"
+              exit 0
+            fi
+            sleep 5
+          done
+          printf 'Failed to read published digest %s\n%s\n' "$digest" "$result" >&2
+          exit 1
