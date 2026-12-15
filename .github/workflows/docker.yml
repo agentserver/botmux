@@ -49,6 +49,7 @@ jobs:
     runs-on: k8s-sg
     timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         arch: [amd64, arm64]
     env:
@@ -126,6 +127,7 @@ jobs:
           build-args: |
             BASE_IMAGE=${{ vars.GHCR_PULL_MIRROR || 'ghcr.io' }}/${{ github.repository_owner }}/botmux@${{ needs.build-base.outputs.digest }}
             BYTED_PROXY_REVISION=${{ env.BYTED_PROXY_REVISION }}
+            ORTHRUS_CLI_DOWNLOAD_URL=https://tosv-va.tiktok-row.org/obj/orthrus-cli-us
           tags: ${{ env.IMAGE }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/agentserver/botmux
