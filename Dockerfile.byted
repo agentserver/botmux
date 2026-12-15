@@ -23,6 +23,10 @@ ARG TARGETARCH
 ARG LARK_CLI_VERSION=1.0.100
 ARG LARK_CLI_SHA256_AMD64=cd7363f731c9e5dd2becd909837922cffea8aad229d581a84eb13c6aa0ce6808
 ARG LARK_CLI_SHA256_ARM64=166e95ffaec34f82123f50316480250329884c09e71a6f92313047e2c5c3fa5d
+ARG ORTHRUS_CLI_VERSION=1.6.34
+ARG ORTHRUS_CLI_DOWNLOAD_URL=https://tosv.byted.org/obj/orthrus-cli
+ARG ORTHRUS_CLI_SHA256_AMD64=75025ea9b3c583f25fbe3639164dc4fcb4fcf5e2b46d581de0a6762acc3e8044
+ARG ORTHRUS_CLI_SHA256_ARM64=092061c00b4ea836d9162d6d324d9b87a4777ccdb28c0afe092f32ce776596f3
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -49,10 +53,25 @@ RUN set -eu; \
 COPY --from=bytedproxyctl-build --chmod=0755 /bytedproxyctl /usr/local/bin/bytedproxyctl
 COPY --chmod=0755 deploy/docker/byted/bytedcli deploy/docker/byted/bkectl /usr/local/bin/
 
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) asset=orthrus-cli; digest="$ORTHRUS_CLI_SHA256_AMD64"; machine=x86-64 ;; \
+      arm64) asset=orthrus-cli-arm; digest="$ORTHRUS_CLI_SHA256_ARM64"; machine='ARM aarch64' ;; \
+      *) printf 'Unsupported orthrus-cli architecture: %s\n' "$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    binary="$(mktemp)"; \
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+      "${ORTHRUS_CLI_DOWNLOAD_URL%/}/$asset" -o "$binary"; \
+    printf '%s  %s\n' "$digest" "$binary" | sha256sum -c -; \
+    file -b "$binary" | grep -F "ELF 64-bit LSB executable, $machine,"; \
+    install -m 0755 "$binary" /usr/local/bin/orthrus-cli; \
+    rm "$binary"
+
 USER node
 RUN --network=none python --version \
     && python -I -c 'import celpy, yaml; env = celpy.Environment(); assert bool(env.program(env.compile("1 + 1 == 2")).evaluate({})); assert yaml.safe_load("enabled: true") == {"enabled": True}' \
     && command -v lark-cli && lark-cli --version \
+    && orthrus-cli -N version | grep -Fx "Version: $ORTHRUS_CLI_VERSION" \
     && bytedproxyctl --version \
     && ssh -V && command -v ssh-keygen \
     && test "$(command -v bytedcli)" = /usr/local/bin/bytedcli \
