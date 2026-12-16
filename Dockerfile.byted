@@ -67,6 +67,9 @@ RUN set -eu; \
     install -m 0755 "$binary" /usr/local/bin/orthrus-cli; \
     rm "$binary"
 
+RUN test -r /usr/share/zoneinfo/Asia/Shanghai \
+    && ln -sfnT /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+
 USER node
 RUN --network=none python --version \
     && python -I -c 'import celpy, yaml; env = celpy.Environment(); assert bool(env.program(env.compile("1 + 1 == 2")).evaluate({})); assert yaml.safe_load("enabled: true") == {"enabled": True}' \

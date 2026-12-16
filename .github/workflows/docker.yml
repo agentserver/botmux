@@ -1,33 +1,56 @@
 name: Docker
-run-name: Package BotMux 3.76.0 and Codex 0.178.0 with Orthrus CLI for amd64 and arm64
-on: workflow_dispatch
+run-name: Package BotMux 3.76.0 and Codex 0.178.0 with Asia/Shanghai for amd64 and arm64
+on:
+  workflow_dispatch:
+    inputs:
+      base_digest:
+        description: Published multi-architecture base image digest to reuse
+        required: false
+        type: string
 
 permissions:
   contents: read
   packages: write
 
 env:
-  IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.76.0-byted-codex-0.178.0-orthrus-1.6.34
+  IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.76.0-byted-codex-0.178.0-orthrus-1.6.34-shanghai
 
 jobs:
   build-base:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
     steps:
+      - name: Reuse published base image
+        id: existing
+        if: inputs.base_digest != ''
+        shell: bash
+        env:
+          BASE_DIGEST: ${{ inputs.base_digest }}
+        run: |
+          if [[ ! "$BASE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'Expected a sha256 digest for the published base image.' >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "$BASE_DIGEST" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
+        if: inputs.base_digest == ''
       - uses: docker/setup-qemu-action@v3
+        if: inputs.base_digest == ''
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
+        if: inputs.base_digest == ''
       - uses: docker/login-action@v3
+        if: inputs.base_digest == ''
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Package the official BotMux release binary
         id: build
+        if: inputs.base_digest == ''
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -158,7 +181,11 @@ jobs:
             test "$(id -u)" = 1000
             test "$(id -g)" = 1000
             test "$(dpkg --print-architecture)" = "$3"
-            test -r /usr/share/zoneinfo/Asia/Shanghai
+            timezone_link="$(readlink /etc/localtime)"
+            test "$timezone_link" = /usr/share/zoneinfo/Asia/Shanghai
+            timezone_offset="$(env -u TZ date +%z)"
+            test "$timezone_offset" = +0800
+            printf "Image timezone: %s (%s)\n" "$timezone_link" "$timezone_offset"
             ! command -v node >/dev/null
             bytedproxyctl --version
             lark-cli --version
