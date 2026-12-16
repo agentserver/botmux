@@ -23,10 +23,10 @@ RUN python3 -m pip install --no-cache-dir --only-binary=:all: \
       --target "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
       'PyYAML==6.0.4' 'cel-python==0.5.0'
 
-ARG BOTMUX_VERSION=3.73.0
+ARG BOTMUX_VERSION=3.76.0
 ARG TARGETARCH
-ARG BOTMUX_SHA256_AMD64=6cc78fbed2684f04e13080e0e2c7ead5cbc29f059c6ea04a8e76bb88871aa2d4
-ARG BOTMUX_SHA256_ARM64=c9cef4df3876bdc2d23ae248ae0a6dcb81854f2a3d5d732030eec4d022afbbde
+ARG BOTMUX_SHA256_AMD64=93c32609ad4919b528817a056f9365d6836d06d2ff194c56e8561afa1c7bdd4d
+ARG BOTMUX_SHA256_ARM64=2b71c5c9ef306e56343d153b49fd48c911462c26ad6911ab6dff64cb1fd83503
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) asset=botmux-linux-x64; digest="$BOTMUX_SHA256_AMD64" ;; \
@@ -41,7 +41,7 @@ RUN set -eu; \
     rm "$binary"; \
     test "$(botmux --version)" = "$BOTMUX_VERSION"
 
-ARG CODEX_VERSION=0.177.4
+ARG CODEX_VERSION=0.178.0
 RUN set -eu; \
     curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/codex-install.sh; \
     CODEX_RELEASE="$CODEX_VERSION" CODEX_INSTALL_DIR=/usr/local/bin CODEX_HOME=/usr/local/share/codex CODEX_NON_INTERACTIVE=1 \
