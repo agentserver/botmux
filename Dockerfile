@@ -23,10 +23,10 @@ RUN python3 -m pip install --no-cache-dir --only-binary=:all: \
       --target "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
       'PyYAML==6.0.4' 'cel-python==0.5.0'
 
-ARG BOTMUX_VERSION=3.79.0
+ARG BOTMUX_VERSION=3.81.0
 ARG TARGETARCH
-ARG BOTMUX_SHA256_AMD64=af0d7e63e38636c7d286d788504fa31f844c28406b41ffe6ac427f67d521a248
-ARG BOTMUX_SHA256_ARM64=3e0f357a390032f3adad6569e7d0faa0caaaf152b63a05ef4f356ffa7883bb52
+ARG BOTMUX_SHA256_AMD64=c1e5393f00d47fe823f2cc45af69003e92d3f7fcf603c6353b94cdffc19b63e9
+ARG BOTMUX_SHA256_ARM64=b208668f4f975fffcf31091f6cb3161940b83b4dcd477d8a24533dbb5315e798
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) asset=botmux-linux-x64; digest="$BOTMUX_SHA256_AMD64" ;; \
