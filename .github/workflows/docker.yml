@@ -194,7 +194,7 @@ jobs:
             timezone_offset="$(env -u TZ date +%z)"
             test "$timezone_offset" = +0800
             printf "Image timezone: %s (%s)\n" "$timezone_link" "$timezone_offset"
-            ! command -v node >/dev/null
+            node --version
             proxy_version="$(bytedproxyctl --version)"
             test "$proxy_version" = "bytedproxyctl $4"
             printf "%s\n" "$proxy_version"

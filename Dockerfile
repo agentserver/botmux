@@ -1,12 +1,7 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS dsh-install
-ARG DSH_VERSION=0.3.0-rc.4
-RUN npm install --prefix /opt/dsh --omit=dev --engine-strict --no-audit --no-fund \
-    "@deepseek-ai/dsh@$DSH_VERSION" pnpm@10.34.10
-
 # Runtime contains the official standalone BotMux binary, Codex CLI and DSH.
-FROM debian:trixie-slim
+FROM node:trixie-slim
 # Runtime system dependencies:
 # - tmux: default session backend (required)
 # - git/curl/ca-certificates: project work and HTTPS
@@ -19,9 +14,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libcairo2 libpango-1.0-0 libpangocairo-1.0-0 \
     libgif7 libjpeg62-turbo librsvg2-2 \
     fonts-noto-cjk fonts-noto-color-emoji \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 1000 node \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash node
+    && rm -rf /var/lib/apt/lists/*
 
 # Keep diagnostic libraries available to the system Python interpreter.
 RUN python3 -m pip install --no-cache-dir --only-binary=:all: \
@@ -58,13 +51,10 @@ RUN set -eu; \
     chown -h node:node /usr/local/bin/codex; \
     test "$(codex --version)" = "codex-cli $CODEX_VERSION"
 
-COPY --from=dsh-install /usr/local/bin/node /opt/dsh/bin/node
-COPY --from=dsh-install /opt/dsh/node_modules /opt/dsh/node_modules
-COPY --chmod=0755 <<'EOF' /usr/local/bin/dsh
-#!/bin/sh
-export PATH="/opt/dsh/bin:/opt/dsh/node_modules/.bin:$PATH"
-exec /opt/dsh/node_modules/.bin/dsh "$@"
-EOF
+ARG DSH_VERSION=0.3.0-rc.4
+RUN --mount=type=cache,target=/root/.npm \
+    npm install --global --omit=dev --engine-strict --no-audit --no-fund \
+      "@deepseek-ai/dsh@$DSH_VERSION" pnpm@10.34.10
 
 WORKDIR /home/node
 
@@ -79,10 +69,10 @@ ENV HOME=/home/node
 ENV WORKING_DIR=/home/node
 
 # 用最终的非 root 身份校验二进制。
-ARG DSH_VERSION=0.3.0-rc.4
 RUN --network=none botmux --version \
     && botmux capabilities --json >/dev/null \
     && codex --version \
+    && node --version \
     && test "$(dsh --version)" = "$DSH_VERSION" \
     && dsh --profile botmux --from-default-profile sdk --dump-config >/dev/null \
     && python3 -I -c 'import celpy, yaml' \
@@ -92,4 +82,5 @@ RUN --network=none botmux --version \
 EXPOSE 7891 8800
 
 # botmux 二进制位于 /usr/local/bin。
+ENTRYPOINT []
 CMD ["botmux", "start"]
