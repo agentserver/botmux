@@ -51,7 +51,7 @@ RUN set -eu; \
     chown -h node:node /usr/local/bin/codex; \
     test "$(codex --version)" = "codex-cli $CODEX_VERSION"
 
-ARG DSH_VERSION=0.3.0-rc.4
+ARG DSH_VERSION=0.4.0-rc.2
 RUN --mount=type=cache,target=/root/.npm \
     npm install --global --omit=dev --engine-strict --no-audit --no-fund \
       "@deepseek-ai/dsh@$DSH_VERSION" pnpm@10.34.10

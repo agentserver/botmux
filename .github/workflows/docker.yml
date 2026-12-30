@@ -1,5 +1,5 @@
 name: Docker
-run-name: Package BotMux 3.97.0, Codex 0.180.0 and DSH 0.3.0-rc.4 with Asia/Shanghai for amd64 and arm64
+run-name: Package BotMux 3.97.0, Codex 0.180.0 and DSH 0.4.0-rc.2 with Asia/Shanghai for amd64 and arm64
 on:
   workflow_dispatch:
     inputs:
@@ -13,10 +13,10 @@ permissions:
   packages: write
 
 env:
-  IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.97.0-byted-codex-0.180.0-orthrus-1.6.34-dsh-0.3.0-rc.4-shanghai
+  IMAGE: ${{ vars.ICM_REGISTRY }}/agentserver/botmux:3.97.0-byted-codex-0.180.0-orthrus-1.6.34-dsh-0.4.0-rc.2-shanghai
   BOTMUX_VERSION: '3.97.0'
   CODEX_VERSION: '0.180.0'
-  DSH_VERSION: '0.3.0-rc.4'
+  DSH_VERSION: '0.4.0-rc.2'
 
 jobs:
   build-base:
