@@ -21,11 +21,11 @@ RUN python3 -m pip install --no-cache-dir --only-binary=:all: \
       --target "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
       'PyYAML==6.0.4' 'cel-python==0.5.0'
 
-ARG BOTMUX_VERSION=3.97.0
+ARG BOTMUX_VERSION=3.98.0
 ARG TARGETARCH
 # SHA-512 integrity of the standalone platform packages on the npm registry.
-ARG BOTMUX_SHA512_AMD64=92e3c739d2c1a67e4a1b307b4e96e557bf79b5de6759582c04383f1f5a31256480885410d59f733d98014d89d4366ce3f40b52492f6d519487d7146f559b6c39
-ARG BOTMUX_SHA512_ARM64=7c1b95f45be9355c8181922651ebddc615ae1b327168f51839b99d73905edf1809af1d5bcf6197f4c517aaeffb6f02a38a6d2fb30421f21b77bd9f9fd4ecd3ee
+ARG BOTMUX_SHA512_AMD64=6c95482334734e9fb4e5ac4a8803a60fac62cf41b38d40461965f3d18e7dc3780588bf0d037351f061d843a74a40a927fd3e879c75337507015f5187ee47a9e5
+ARG BOTMUX_SHA512_ARM64=dff3af06e240c6285f83d028353e89a5299d8b03644986f918814367a3599a1dc3483cfccda8c7161d58cc9b98a02104bd9c7a31d92d2779a925390a21468052
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) pkg=botmux-linux-x64; digest="$BOTMUX_SHA512_AMD64" ;; \
